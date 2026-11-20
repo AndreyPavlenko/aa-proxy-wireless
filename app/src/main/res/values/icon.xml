@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+	<!-- Shared by the launcher and notification icons; car holes use evenOdd -->
+	<string name="icon_waves" translatable="false">M48.34,34.34 A8,8 0 0,1 59.66,34.34 M43.39,29.39 A15,15 0 0,1 64.61,29.39</string>
+	<string name="icon_car" translatable="false">M54,37.5 a2.5,2.5 0 1,0 0.01,0 Z M38,58 L42.5,49.5 A3,3 0 0,1 45.2,48 H62.8 A3,3 0 0,1 65.5,49.5 L70,58 H72 A4,4 0 0,1 76,62 V72 A2,2 0 0,1 74,74 H72 V78 A2,2 0 0,1 70,80 H68 A2,2 0 0,1 66,78 V74 H42 V78 A2,2 0 0,1 40,80 H38 A2,2 0 0,1 36,78 V74 H34 A2,2 0 0,1 32,72 V62 A4,4 0 0,1 36,58 Z M41.5,57 L44.5,51 H63.5 L66.5,57 Z M36,65 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0 Z M66,65 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0 Z</string>
+</resources>

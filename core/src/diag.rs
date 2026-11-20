@@ -1,0 +1,175 @@
+//! Diagnostics: X.509 summaries and channel-0 control-message decode.
+//! Metadata only (no payloads, no keys); verbose output is gated behind the diag flag.
+
+use crate::protos::AuthResponse;
+use crate::protos::ControlMessageType::MESSAGE_AUTH_COMPLETE;
+use log::info;
+use protobuf::Message;
+use rustls::Connection;
+use std::path::Path;
+
+const AUTH_COMPLETE: u16 = MESSAGE_AUTH_COMPLETE as u16;
+
+/// Reads a big-endian u16 at `i`, if present.
+fn be16(b: &[u8], i: usize) -> Option<u16> {
+    Some(u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]))
+}
+
+// --- X.509 (DER) summary -------------------------------------------------------------------------
+
+/// One DER TLV: returns (tag, content, rest). Supports short and long definite lengths.
+fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let tag = *b.first()?;
+    let l0 = *b.get(1)? as usize;
+    let (len, hdr) = if l0 < 0x80 {
+        (l0, 2)
+    } else {
+        let n = l0 & 0x7f;
+        if n == 0 || n > 4 {
+            return None;
+        }
+        let mut len = 0usize;
+        for i in 0..n {
+            len = (len << 8) | *b.get(2 + i)? as usize;
+        }
+        (len, 2 + n)
+    };
+    let content = b.get(hdr..hdr + len)?;
+    Some((tag, content, &b[hdr + len..]))
+}
+
+/// Collects the textual atoms (PrintableString/UTF8String/IA5String) of a Name, in order.
+fn names(b: &[u8], out: &mut Vec<String>) {
+    let mut p = b;
+    while let Some((tag, content, rest)) = tlv(p) {
+        match tag {
+            0x0c | 0x13 | 0x16 => {
+                if let Ok(s) = std::str::from_utf8(content) {
+                    out.push(s.to_string());
+                }
+            }
+            0x30 | 0x31 | 0xa0 => names(content, out),
+            _ => {}
+        }
+        p = rest;
+    }
+}
+
+fn name_str(b: &[u8]) -> String {
+    let mut v = Vec::new();
+    names(b, &mut v);
+    v.join(",")
+}
+
+pub fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Human-readable summary of a certificate: version, serial, issuer/subject names, validity.
+/// The validity strings are printed raw so a non-RFC5280 form (e.g. a `-0700` offset) is visible.
+pub fn cert_summary(der: &[u8]) -> String {
+    (|| {
+        let (_, cert, _) = tlv(der)?;
+        let (_, tbs, _) = tlv(cert)?;
+        let (tag, head, after_head) = tlv(tbs)?;
+        let (version, mut p) = if tag == 0xa0 {
+            let (_, vint, _) = tlv(head)?;
+            (u32::from(*vint.last().unwrap_or(&0)) + 1, after_head)
+        } else {
+            (1u32, tbs)
+        };
+        let (_, serial, rest) = tlv(p)?;
+        p = rest;
+        let (_, _algo, rest) = tlv(p)?;
+        p = rest;
+        let (_, issuer, rest) = tlv(p)?;
+        p = rest;
+        let (_, validity, rest) = tlv(p)?;
+        p = rest;
+        let (_, subject, _) = tlv(p)?;
+        let (_, not_before, after_nb) = tlv(validity)?;
+        let (_, not_after, _) = tlv(after_nb)?;
+        Some(format!(
+            "v{version} serial={} issuer=[{}] subject=[{}] notBefore={} notAfter={}",
+            hex(serial),
+            name_str(issuer),
+            name_str(subject),
+            String::from_utf8_lossy(not_before),
+            String::from_utf8_lossy(not_after),
+        ))
+    })()
+    .unwrap_or_else(|| format!("unparseable cert ({} bytes)", der.len()))
+}
+
+/// Logs the summary of the car-facing certificate we present, read from the same
+/// `md_cert.pem` that `tls::server` loads.
+pub fn log_own_cert(dir: &Path) {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::CertificateDer;
+    match CertificateDer::from_pem_file(dir.join("md_cert.pem")) {
+        Ok(der) => info!("own[md]: {}", cert_summary(&der)),
+        Err(e) => info!("own[md]: load failed: {e}"),
+    }
+}
+
+/// Logs the negotiated TLS parameters and every peer certificate of `tls`, labelled by `side`.
+pub fn log_tls(side: &str, tls: &Connection) {
+    let version = tls.protocol_version();
+    let suite = tls.negotiated_cipher_suite().map(|s| s.suite());
+    info!("{side}: TLS {version:?} {suite:?}");
+    match tls.peer_certificates() {
+        Some(certs) if !certs.is_empty() => {
+            for (i, c) in certs.iter().enumerate() {
+                info!("{side}: peer cert[{i}] {}", cert_summary(c));
+            }
+        }
+        _ => info!("{side}: no peer certificate"),
+    }
+}
+
+// --- channel-0 control-message decode ------------------------------------------------------------
+
+/// Returns the `AuthResponse.status` iff `plain` is a decodable channel-0 AUTH_COMPLETE message.
+pub fn auth_status(plain: &[u8]) -> Option<i32> {
+    if be16(plain, 0)? != AUTH_COMPLETE {
+        return None;
+    }
+    AuthResponse::parse_from_bytes(plain.get(2..)?).ok().map(|a| a.status())
+}
+
+/// Logs a decoded channel-0 control message (its type, and AuthResponse.status for AUTH_COMPLETE).
+pub fn log_control(side: &str, plain: &[u8]) {
+    let Some(id) = be16(plain, 0) else {
+        return info!("{side}: channel 0 message too short ({} bytes)", plain.len());
+    };
+    if id == AUTH_COMPLETE {
+        match AuthResponse::parse_from_bytes(&plain[2..]) {
+            Ok(a) => info!("{side}: channel 0 AUTH_COMPLETE AuthResponse.status={}", a.status()),
+            Err(e) => info!("{side}: channel 0 AUTH_COMPLETE (undecodable: {e})"),
+        }
+    } else {
+        info!("{side}: channel 0 control message type {id}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::CertificateDer;
+
+    #[test]
+    fn summarizes_x509() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/md_cert.pem");
+        let der = CertificateDer::from_pem_file(path).unwrap();
+        let s = cert_summary(&der);
+        assert!(s.starts_with("v3 serial=09a22165f4b0fb43cce95c533952026a0878a651"), "{s}");
+        assert!(s.contains("issuer=[md-test]") && s.contains("subject=[md-test]"), "{s}");
+        assert!(s.contains("notBefore=261119225048Z"), "{s}");
+    }
+
+    #[test]
+    fn unparseable_cert_is_reported() {
+        assert_eq!(cert_summary(&[1, 2, 3]), "unparseable cert (3 bytes)");
+    }
+}

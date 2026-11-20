@@ -1,0 +1,167 @@
+import com.android.build.api.variant.HostTestBuilder
+import java.util.Properties
+
+plugins {
+	alias(libs.plugins.androidApplication)
+	alias(libs.plugins.composeMultiplatform)
+	alias(libs.plugins.composeCompiler)
+}
+
+val localProps =
+	Properties().apply {
+		rootProject
+			.file("local.properties")
+			.takeIf { it.isFile }
+			?.inputStream()
+			?.use { load(it) }
+	}
+
+android {
+	namespace = "me.aap.aaproxy"
+	compileSdk =
+		libs.versions.android.compileSdk
+			.get()
+			.toInt()
+	ndkVersion =
+		libs.versions.android.ndk
+			.get()
+
+	defaultConfig {
+		applicationId = "me.aap.aaproxy"
+		minSdk =
+			libs.versions.android.minSdk
+				.get()
+				.toInt()
+		targetSdk =
+			libs.versions.android.targetSdk
+				.get()
+				.toInt()
+		versionCode = 1
+		versionName = "0.1.0"
+		ndk { abiFilters += "arm64-v8a" }
+	}
+
+	if (localProps["storeFile"] != null) {
+		signingConfigs {
+			create("release") {
+				storeFile = file(localProps["storeFile"] as String)
+				storePassword = localProps.getProperty("storePassword")
+				keyAlias = localProps.getProperty("keyAlias")
+				keyPassword = localProps.getProperty("keyPassword")
+			}
+		}
+	}
+
+	buildTypes {
+		getByName("debug") {
+			if (localProps["storeFile"] != null) {
+				signingConfig = signingConfigs.getByName("release")
+			}
+		}
+		getByName("release") {
+			isMinifyEnabled = true
+			proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+			if (localProps["storeFile"] != null) {
+				signingConfig = signingConfigs.getByName("release")
+			}
+		}
+	}
+
+	compileOptions {
+		sourceCompatibility = JavaVersion.VERSION_17
+		targetCompatibility = JavaVersion.VERSION_17
+	}
+
+	// Compose Preview packages resources through unit tests
+	testOptions.unitTests.isIncludeAndroidResources = true
+}
+
+/** Packages the TLS certificates as `assets/certs/<name>.pem`. */
+abstract class BundleCerts : DefaultTask() {
+	@get:InputFiles
+	@get:PathSensitive(PathSensitivity.NAME_ONLY)
+	abstract val sources: ListProperty<File>
+
+	@get:OutputDirectory
+	abstract val output: DirectoryProperty
+
+	@TaskAction
+	fun bundle() {
+		val dir = output.get().dir("certs").asFile
+		sources.get().forEach { src ->
+			if (!src.isFile) throw GradleException("Certificate not found: $src")
+			src.copyTo(dir.resolve(src.name), overwrite = true)
+		}
+	}
+}
+
+val bundleCerts =
+	tasks.register<BundleCerts>("bundleCerts") {
+		// Lazy, so the project configures without the certificates
+		sources.set(
+			provider {
+				val dir = localProps.getProperty("aa.certs.dir") ?: throw GradleException("Set aa.certs.dir in local.properties")
+				listOf("hu_cert", "hu_key", "md_cert", "md_key").map { rootProject.file("$dir/$it.pem") }
+			},
+		)
+	}
+
+// AGP 9 enables unit tests for debug only; Compose Preview needs them on every variant
+androidComponents {
+	beforeVariants { it.hostTests[HostTestBuilder.UNIT_TEST_TYPE]?.enable = true }
+	onVariants { it.sources.assets?.addGeneratedSourceDirectory(bundleCerts, BundleCerts::output) }
+}
+
+kotlin {
+	compilerOptions {
+		jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+	}
+}
+
+// Rust core (P/core) -> libaaproxy.so for arm64-v8a.
+val coreTarget = "aarch64-linux-android"
+val coreLibs =
+	layout.buildDirectory
+		.dir("generated/core/jniLibs")
+		.get()
+		.asFile
+android.sourceSets["main"].jniLibs.directories += coreLibs.path
+val coreBuild =
+	tasks.register<Exec>("cargoCore") {
+		val out =
+			layout.buildDirectory
+				.dir("cargo")
+				.get()
+				.asFile
+		val bin =
+			androidComponents.sdkComponents.sdkDirectory.get().asFile.resolve(
+				"ndk/${libs.versions.android.ndk.get()}/toolchains/llvm/prebuilt/linux-x86_64/bin",
+			)
+		val clang = bin.resolve("$coreTarget${libs.versions.android.minSdk.get()}-clang").path
+		val prefix = "CARGO_TARGET_${coreTarget.uppercase().replace('-', '_')}"
+		val cc = coreTarget.replace('-', '_')
+		workingDir(rootProject.file("core"))
+		environment("CARGO_TARGET_DIR", out.path)
+		environment("${prefix}_LINKER", clang)
+		environment("${prefix}_RUSTFLAGS", "-C link-arg=-Wl,-z,max-page-size=16384")
+		// ring builds C/asm through the cc crate.
+		environment("CC_$cc", clang)
+		environment("AR_$cc", bin.resolve("llvm-ar").path)
+		commandLine("cargo", "build", "--release", "--locked", "--target", coreTarget)
+		doLast {
+			out
+				.resolve("$coreTarget/release/libaaproxy.so")
+				.copyTo(coreLibs.resolve("arm64-v8a/libaaproxy.so"), overwrite = true)
+		}
+	}
+
+tasks.named("preBuild") {
+	dependsOn(coreBuild)
+}
+
+dependencies {
+	implementation(libs.androidx.activity.compose)
+	implementation(libs.compose.foundation)
+	implementation(libs.compose.material3)
+	implementation(libs.compose.ui)
+}

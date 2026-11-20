@@ -1,0 +1,27 @@
+[package]
+name = "aaproxy"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+log = "0.4"
+protobuf = "3.7"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging", "prefer-post-quantum"] }
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "macros"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "=0.21.1", default-features = false }
+
+[build-dependencies]
+protobuf-codegen = "3.7"
+protoc-bin-vendored = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

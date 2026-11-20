@@ -1,0 +1,7 @@
+.*/
+!.github/
+!.gitignore
+*.iml
+build/
+local.properties
+/certificates/

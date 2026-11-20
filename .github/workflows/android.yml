@@ -1,0 +1,173 @@
+name: Android
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_call:
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+      ANDROID_STORE_PASSWORD:
+      ANDROID_KEY_ALIAS:
+      ANDROID_KEY_PASSWORD:
+      AA_HU_CERT:
+      AA_HU_KEY:
+      AA_MD_CERT:
+      AA_MD_KEY:
+
+permissions:
+  actions: write # Prunes older artifacts.
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.sdk.outputs.version }}
+    steps:
+      - name: Check secrets
+        env:
+          MISSING: >-
+            ${{ secrets.ANDROID_KEYSTORE_BASE64 == '' && 'ANDROID_KEYSTORE_BASE64' || '' }}
+            ${{ secrets.ANDROID_STORE_PASSWORD == '' && 'ANDROID_STORE_PASSWORD' || '' }}
+            ${{ secrets.ANDROID_KEY_ALIAS == '' && 'ANDROID_KEY_ALIAS' || '' }}
+            ${{ secrets.ANDROID_KEY_PASSWORD == '' && 'ANDROID_KEY_PASSWORD' || '' }}
+            ${{ secrets.AA_HU_CERT == '' && 'AA_HU_CERT' || '' }}
+            ${{ secrets.AA_HU_KEY == '' && 'AA_HU_KEY' || '' }}
+            ${{ secrets.AA_MD_CERT == '' && 'AA_MD_CERT' || '' }}
+            ${{ secrets.AA_MD_KEY == '' && 'AA_MD_KEY' || '' }}
+        run: |
+          missing=$(echo $MISSING)
+          [ -z "$missing" ] || { echo "Missing secrets: $missing" >&2; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Read versions
+        id: sdk
+        run: |
+          echo "ndk=$(sed -n 's/^android-ndk = "\(.*\)"/\1/p' gradle/libs.versions.toml)" >> "$GITHUB_OUTPUT"
+          echo "compile=$(sed -n 's/^android-compileSdk = "\(.*\)"/\1/p' gradle/libs.versions.toml)" >> "$GITHUB_OUTPUT"
+          version=$(sed -n 's/^\s*versionName = "\(.*\)"/\1/p' app/build.gradle.kts)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add aarch64-linux-android
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            core/target
+            app/build/cargo
+          key: cargo-${{ runner.os }}-${{ hashFiles('core/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Test core
+        working-directory: core
+        run: cargo test --locked
+
+      - name: Install Android SDK packages
+        env:
+          NDK: ${{ steps.sdk.outputs.ndk }}
+          COMPILE_SDK: ${{ steps.sdk.outputs.compile }}
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses > /dev/null
+          "$sdkmanager" "platforms;android-$COMPILE_SDK" "ndk;$NDK"
+
+      - name: Write signing configuration
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          HU_CERT: ${{ secrets.AA_HU_CERT }}
+          HU_KEY: ${{ secrets.AA_HU_KEY }}
+          MD_CERT: ${{ secrets.AA_MD_CERT }}
+          MD_KEY: ${{ secrets.AA_MD_KEY }}
+        run: |
+          umask 077
+          dir="$RUNNER_TEMP/signing"
+          mkdir -p "$dir"
+          base64 -d <<< "$KEYSTORE" > "$dir/release.jks"
+          printf '%s\n' "$HU_CERT" > "$dir/hu_cert.pem"
+          printf '%s\n' "$HU_KEY" > "$dir/hu_key.pem"
+          printf '%s\n' "$MD_CERT" > "$dir/md_cert.pem"
+          printf '%s\n' "$MD_KEY" > "$dir/md_key.pem"
+          {
+            printf 'sdk.dir=%s\n' "${ANDROID_HOME//\\/\\\\}"
+            printf 'storeFile=%s\n' "${dir//\\/\\\\}/release.jks"
+            printf 'storePassword=%s\n' "${STORE_PASSWORD//\\/\\\\}"
+            printf 'keyAlias=%s\n' "${KEY_ALIAS//\\/\\\\}"
+            printf 'keyPassword=%s\n' "${KEY_PASSWORD//\\/\\\\}"
+            printf 'aa.certs.dir=%s\n' "${dir//\\/\\\\}"
+          } > local.properties
+
+      - name: Build APK
+        # The build cache would store the bundled private keys in the shared Gradle cache
+        run: ./gradlew --no-build-cache :app:assembleRelease
+
+      - name: Remove signing configuration
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/signing" local.properties
+
+      - name: Verify APK
+        run: |
+          apksigner=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)/apksigner
+          apk="aa-proxy-$VERSION.apk"
+          mv app/build/outputs/apk/release/app-release.apk "$apk"
+          "$apksigner" verify --print-certs "$apk"
+          libs=$(unzip -Z1 "$apk" | grep '^lib/' | cut -d/ -f2 | sort -u)
+          [ "$libs" = arm64-v8a ]
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android
+          path: aa-proxy-${{ env.VERSION }}.apk
+          archive: false
+          if-no-files-found: error
+
+      - name: Prune older artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh api --paginate "repos/$GH_REPO/actions/artifacts?name=android&per_page=100" --jq '.artifacts[]
+            | select(.workflow_run.head_branch == env.GITHUB_REF_NAME and .workflow_run.id != (env.GITHUB_RUN_ID | tonumber)) | .id' |
+            xargs -r -I{} gh api -X DELETE "repos/$GH_REPO/actions/artifacts/{}"
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: apk
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.apk.outputs.version }}
+        run: |
+          # The app compares the release tag with its versionName
+          [ "$GITHUB_REF_NAME" = "v$VERSION" ] || { echo "Tag $GITHUB_REF_NAME does not match versionName $VERSION" >&2; exit 1; }
+          gh release create "$GITHUB_REF_NAME" "aa-proxy-$VERSION.apk" --verify-tag --generate-notes
