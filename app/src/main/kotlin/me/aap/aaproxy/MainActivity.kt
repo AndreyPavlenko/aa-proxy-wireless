@@ -77,7 +77,8 @@ class MainActivity : ComponentActivity() {
 		enableEdgeToEdge()
 		super.onCreate(savedInstanceState)
 		car = prefs.carAddress
-		perms.launch(PERMS)
+		// Not again on recreation (rotation)
+		if (savedInstanceState == null) perms.launch(PERMS)
 		setContent {
 			AppTheme { Surface(Modifier.fillMaxSize()) { Screen() } }
 		}
@@ -97,6 +98,7 @@ class MainActivity : ComponentActivity() {
 	}
 
 	private fun enableAutoStart(mac: String) {
+		message = ""
 		val request = AssociationRequest.Builder()
 			.addDeviceFilter(BluetoothDeviceFilter.Builder().setAddress(mac).build())
 			.setSingleDevice(true)
@@ -154,6 +156,8 @@ class MainActivity : ComponentActivity() {
 						val selected = d.address == car
 						Row(
 							Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(selected, role = Role.RadioButton) {
+								// Only the selected car's auto-start is shown, so the old one could not be disabled later
+								if (!selected) association?.let(::disableAutoStart)
 								car = d.address
 								prefs.carAddress = d.address
 								refresh()

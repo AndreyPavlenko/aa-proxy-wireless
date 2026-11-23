@@ -41,7 +41,7 @@ class CarWifi(ctx: Context) : Closeable {
 	}
 
 	fun connect(info: CarWifiInfo, timeoutMs: Int = 60_000): Network {
-		Diag.log { "Car Wi-Fi bssid=${info.bssid} security=${info.securityMode} key=${info.key.length} chars" }
+		Diag.log { "Car Wi-Fi bssid=**:**:**:**:${info.bssid.takeLast(5)} security=${info.securityMode} key=${info.key.length} chars" }
 		val spec = WifiNetworkSpecifier.Builder().setSsid(info.ssid).apply {
 			try {
 				MacAddress.fromString(info.bssid).takeIf { it.toString() != "00:00:00:00:00:00" }?.let(::setBssid)

@@ -5,6 +5,7 @@ import android.companion.CompanionDeviceManager
 import android.companion.CompanionDeviceService
 import android.companion.DevicePresenceEvent
 import android.os.Build.VERSION.SDK_INT
+import androidx.annotation.RequiresApi
 
 class CarPresenceService : CompanionDeviceService() {
 	override fun onCreate() {
@@ -26,6 +27,7 @@ class CarPresenceService : CompanionDeviceService() {
 		ProxyService.carAbsent(this)
 	}
 
+	@RequiresApi(36)
 	override fun onDevicePresenceEvent(event: DevicePresenceEvent) {
 		val cdm = getSystemService(CompanionDeviceManager::class.java)
 		if (cdm.myAssociations.none { it.id == event.associationId && isCar(it) }) return

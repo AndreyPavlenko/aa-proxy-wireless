@@ -6,6 +6,7 @@ import android.content.Context
 import java.io.File
 import kotlin.properties.ReadWriteProperty
 import kotlin.reflect.KProperty
+import androidx.core.content.edit
 
 /** Copies the certificates bundled in `assets/certs` into `filesDir/certs`; the core reads them from disk. */
 fun Context.installCerts(): File = File(filesDir, "certs").apply {
@@ -24,10 +25,10 @@ class Prefs(ctx: Context) {
 
 	var carAddress: String?
 		get() = sp.getString("carAddress", null)
-		set(v) = sp.edit().putString("carAddress", v).apply()
+		set(v) = sp.edit { putString("carAddress", v) }
 	var dpi: Int
 		get() = sp.getInt("dpi", 0)
-		set(v) = sp.edit().putInt("dpi", v).apply()
+		set(v) = sp.edit { putInt("dpi", v) }
 	var noTapRestriction by flag()
 	var videoInMotion by flag()
 	var developerMode by flag()
@@ -42,6 +43,6 @@ class Prefs(ctx: Context) {
 	private fun flag() = object : ReadWriteProperty<Any?, Boolean> {
 		override fun getValue(thisRef: Any?, property: KProperty<*>) = sp.getBoolean(property.name, false)
 		override fun setValue(thisRef: Any?, property: KProperty<*>, value: Boolean) =
-			sp.edit().putBoolean(property.name, value).apply()
+			sp.edit { putBoolean(property.name, value) }
 	}
 }

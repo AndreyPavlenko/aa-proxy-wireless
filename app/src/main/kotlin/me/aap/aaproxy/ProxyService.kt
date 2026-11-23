@@ -1,5 +1,6 @@
 package me.aap.aaproxy
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,6 +11,7 @@ import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Handler
 import android.os.Looper
@@ -17,6 +19,7 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import androidx.annotation.RequiresPermission
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.Closeable
@@ -150,6 +153,8 @@ class ProxyService : Service() {
 		val prefs = Prefs(this)
 		val mac = prefs.carAddress ?: return status("Error: no car selected")
 		if (carAssociation(mac) == null) return status("Error: enable auto-start for the car first")
+		if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED)
+			return status("Error: Bluetooth permission denied")
 		val certs = installCerts()
 		val device = getSystemService(BluetoothManager::class.java).adapter.getRemoteDevice(mac)
 
@@ -188,6 +193,7 @@ class ProxyService : Service() {
 	}
 
 	// Car first: it refused RFCOMM when bootstrap ran after the AA session started; the AA server tolerates idle
+	@RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
 	private fun connect(device: BluetoothDevice): Pair<Socket, Socket> {
 		val bootstrap = track(CarBootstrap(device) { linkUp != 0L && SystemClock.elapsedRealtime() - linkUp >= SETTLE_MS })
 		status("Connecting to car")

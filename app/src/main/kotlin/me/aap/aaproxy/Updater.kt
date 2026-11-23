@@ -1,5 +1,6 @@
 package me.aap.aaproxy
 
+import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -98,6 +99,7 @@ object Updater {
 		readTimeout = TIMEOUT
 	}.getInputStream()
 
+	@SuppressLint("RequestInstallPackagesPolicy")
 	private fun install(ctx: Context, r: Release) {
 		status(ctx, R.string.update_downloading, r.version)
 		val pi = ctx.packageManager.packageInstaller

@@ -11,7 +11,7 @@ use std::path::Path;
 const AUTH_COMPLETE: u16 = MESSAGE_AUTH_COMPLETE as u16;
 
 /// Reads a big-endian u16 at `i`, if present.
-fn be16(b: &[u8], i: usize) -> Option<u16> {
+pub fn be16(b: &[u8], i: usize) -> Option<u16> {
     Some(u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]))
 }
 
@@ -34,12 +34,13 @@ fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
         }
         (len, 2 + n)
     };
-    let content = b.get(hdr..hdr + len)?;
-    Some((tag, content, &b[hdr + len..]))
+    let end = hdr.checked_add(len)?;
+    Some((tag, b.get(hdr..end)?, &b[end..]))
 }
 
 /// Collects the textual atoms (PrintableString/UTF8String/IA5String) of a Name, in order.
-fn names(b: &[u8], out: &mut Vec<String>) {
+/// `depth` bounds the recursion on peer-supplied DER.
+fn names(b: &[u8], depth: u8, out: &mut Vec<String>) {
     let mut p = b;
     while let Some((tag, content, rest)) = tlv(p) {
         match tag {
@@ -48,7 +49,7 @@ fn names(b: &[u8], out: &mut Vec<String>) {
                     out.push(s.to_string());
                 }
             }
-            0x30 | 0x31 | 0xa0 => names(content, out),
+            0x30 | 0x31 | 0xa0 if depth > 0 => names(content, depth - 1, out),
             _ => {}
         }
         p = rest;
@@ -57,12 +58,16 @@ fn names(b: &[u8], out: &mut Vec<String>) {
 
 fn name_str(b: &[u8]) -> String {
     let mut v = Vec::new();
-    names(b, &mut v);
+    names(b, 8, &mut v);
     v.join(",")
 }
 
 pub fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    use std::fmt::Write;
+    b.iter().fold(String::with_capacity(2 * b.len()), |mut s, x| {
+        let _ = write!(s, "{x:02x}");
+        s
+    })
 }
 
 /// Human-readable summary of a certificate: version, serial, issuer/subject names, validity.
@@ -137,18 +142,11 @@ pub fn auth_status(plain: &[u8]) -> Option<i32> {
     AuthResponse::parse_from_bytes(plain.get(2..)?).ok().map(|a| a.status())
 }
 
-/// Logs a decoded channel-0 control message (its type, and AuthResponse.status for AUTH_COMPLETE).
+/// Logs the type of a channel-0 control message that [auth_status] did not decode.
 pub fn log_control(side: &str, plain: &[u8]) {
-    let Some(id) = be16(plain, 0) else {
-        return info!("{side}: channel 0 message too short ({} bytes)", plain.len());
-    };
-    if id == AUTH_COMPLETE {
-        match AuthResponse::parse_from_bytes(&plain[2..]) {
-            Ok(a) => info!("{side}: channel 0 AUTH_COMPLETE AuthResponse.status={}", a.status()),
-            Err(e) => info!("{side}: channel 0 AUTH_COMPLETE (undecodable: {e})"),
-        }
-    } else {
-        info!("{side}: channel 0 control message type {id}");
+    match be16(plain, 0) {
+        Some(id) => info!("{side}: channel 0 control message type {id}"),
+        None => info!("{side}: channel 0 message too short ({} bytes)", plain.len()),
     }
 }
 

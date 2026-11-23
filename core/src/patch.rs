@@ -120,7 +120,7 @@ fn patch_sdr(o: Opts, sensor: &mut Option<u8>, sdr: &mut ServiceDiscoveryRespons
     }
 
     if let Some(svc) = sdr.services.iter_mut().find(|s| !s.sensor_source_service.sensors.is_empty()) {
-        let id = svc.id() as u8;
+        let id = u8::try_from(svc.id()).ok();
         let src = svc.sensor_source_service.as_mut().expect("non-empty sensors");
         let len = src.sensors.len();
         if o.no_tap_restriction {
@@ -131,8 +131,8 @@ fn patch_sdr(o: Opts, sensor: &mut Option<u8>, sdr: &mut ServiceDiscoveryRespons
             }
         }
         if o.video_in_motion {
-            *sensor = Some(id);
-            info!("patch: sensor channel {id:#04x}");
+            *sensor = id;
+            info!("patch: sensor channel {id:?}");
             let len = src.sensors.len();
             let motion = [SENSOR_ACCELEROMETER_DATA, SENSOR_GYROSCOPE_DATA, SENSOR_DEAD_RECKONING_DATA, SENSOR_SPEED];
             src.sensors.retain(|s| !motion.contains(&s.sensor_type()));
@@ -165,44 +165,46 @@ fn patch_sdr(o: Opts, sensor: &mut Option<u8>, sdr: &mut ServiceDiscoveryRespons
 
 /// Video in motion: reports a parked, stationary car.
 fn patch_batch(b: &mut SensorBatch) -> bool {
+    // A batch may carry several samples per sensor; each must look parked.
     let mut changed = false;
-    if let Some(d) = b.driving_status_data.first_mut() {
+    for d in &mut b.driving_status_data {
         changed |= put(&mut d.status, 0);
     }
-    if let Some(d) = b.gear_data.first_mut() {
+    for d in &mut b.gear_data {
         changed |= put(&mut d.gear, Gear::GEAR_PARK.into());
     }
-    if let Some(d) = b.parking_brake_data.first_mut() {
+    for d in &mut b.parking_brake_data {
         changed |= put(&mut d.parking_brake, true);
     }
-    if let Some(d) = b.speed_data.first_mut() {
+    for d in &mut b.speed_data {
         changed |= put(&mut d.speed_e3, 0) | put(&mut d.cruise_engaged, false);
     }
-    if let Some(d) = b.location_data.first_mut() {
+    for d in &mut b.location_data {
         changed |= put(&mut d.speed_e3, 0) | put(&mut d.bearing_e6, 0);
     }
-    if let Some(d) = b.accelerometer_data.first_mut() {
+    for d in &mut b.accelerometer_data {
         // Parked car feels gravity only.
         changed |= put(&mut d.acceleration_x_e3, 0)
             | put(&mut d.acceleration_y_e3, 0)
             | put(&mut d.acceleration_z_e3, 9810);
     }
-    if let Some(d) = b.gyroscope_data.first_mut() {
+    for d in &mut b.gyroscope_data {
         changed |= put(&mut d.rotation_speed_x_e3, 0)
             | put(&mut d.rotation_speed_y_e3, 0)
             | put(&mut d.rotation_speed_z_e3, 0);
     }
-    if let Some(d) = b.dead_reckoning_data.first_mut() {
+    for d in &mut b.dead_reckoning_data {
         changed |= put(&mut d.steering_angle_e1, 0);
-        if d.wheel_speed_e3 != [0; 4] {
-            d.wheel_speed_e3 = vec![0; 4];
+        // Keeps the car's wheel count.
+        if d.wheel_speed_e3.iter().any(|&w| w != 0) {
+            d.wheel_speed_e3.fill(0);
             changed = true;
         }
     }
-    if let Some(d) = b.compass_data.first_mut() {
+    for d in &mut b.compass_data {
         changed |= put(&mut d.pitch_e6, 0) | put(&mut d.roll_e6, 0);
     }
-    if let Some(d) = b.rpm_data.first_mut() {
+    for d in &mut b.rpm_data {
         // Idle engine.
         changed |= put(&mut d.rpm_e3, 700_000);
     }
@@ -267,6 +269,7 @@ mod tests {
         let s = b.speed_data.add();
         s.set_speed_e3(20_000);
         s.set_cruise_engaged(true);
+        b.speed_data.add().set_speed_e3(21_000);
         let l = b.location_data.add();
         l.set_latitude_e7(1);
         l.set_longitude_e7(2);
@@ -381,13 +384,13 @@ mod tests {
         assert_eq!(b.driving_status_data[0].status(), 0);
         assert_eq!(b.gear_data[0].gear(), Gear::GEAR_PARK);
         assert!(b.parking_brake_data[0].parking_brake());
-        assert_eq!((b.speed_data[0].speed_e3(), b.speed_data[0].cruise_engaged()), (0, false));
+        assert!(b.speed_data.iter().all(|s| (s.speed_e3(), s.cruise_engaged()) == (0, false)));
         let l = &b.location_data[0];
         assert_eq!((l.latitude_e7(), l.speed_e3(), l.bearing_e6()), (1, 0, 0));
         let a = &b.accelerometer_data[0];
         assert_eq!((a.acceleration_x_e3(), a.acceleration_y_e3(), a.acceleration_z_e3()), (0, 0, 9810));
         assert_eq!(b.gyroscope_data[0].rotation_speed_z_e3(), 0);
-        assert_eq!((b.dead_reckoning_data[0].steering_angle_e1(), &b.dead_reckoning_data[0].wheel_speed_e3[..]), (0, &[0; 4][..]));
+        assert_eq!((b.dead_reckoning_data[0].steering_angle_e1(), &b.dead_reckoning_data[0].wheel_speed_e3[..]), (0, &[0; 2][..]));
         let c = &b.compass_data[0];
         assert_eq!((c.bearing_e6(), c.pitch_e6(), c.roll_e6()), (90, 0, 0));
         assert_eq!(b.rpm_data[0].rpm_e3(), 700_000);

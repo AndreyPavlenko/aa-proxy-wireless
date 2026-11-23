@@ -144,6 +144,7 @@ struct Rewriter {
     patcher: Patcher,
     /// Channel -> (FIRST frame flags, max length, plaintext so far).
     asm: HashMap<u8, (u8, usize, Vec<u8>)>,
+    diag: bool,
 }
 
 impl Rewriter {
@@ -181,6 +182,9 @@ impl Rewriter {
             return Ok(true);
         }
         let (flags, _, mut msg) = e.remove();
+        if h.ch == 0 {
+            car_control(&msg, self.diag)?;
+        }
         self.patcher.car_to_phone(h.ch, &mut msg)?;
         let base = flags & !MASK;
         for (kind, range) in frame::fragments(msg.len()) {
@@ -188,6 +192,25 @@ impl Rewriter {
         }
         Ok(true)
     }
+}
+
+/// Always surfaces the car's channel-0 auth verdict: relay on success, fail on rejection.
+/// Other control messages stay behind the diag flag.
+fn car_control(msg: &[u8], diag: bool) -> Result<()> {
+    let Some(status) = diag::auth_status(msg) else {
+        if diag {
+            diag::log_control("car", msg);
+        }
+        return Ok(());
+    };
+    info!("car: AUTH_COMPLETE AuthResponse.status={status}");
+    if status != 0 {
+        return Err(format!(
+            "car rejected auth (AuthResponse.status={status}); the car refused the car-facing identity — present a valid, non-expired phone certificate (subject O=CarService) the car trusts"
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Appends the plaintext of a frame payload to `out`.
@@ -280,20 +303,9 @@ fn pump(src: &mut Side, dst: &mut Side, mut rw: Option<&mut Rewriter>, plain: &m
                 if !done {
                     plain.clear();
                     open(&mut src.tls, h.flags, payload, plain)?;
-                    // Always surface the car's channel-0 auth verdict: relay on success, fail on
-                    // rejection. Other control messages stay behind the diag flag.
-                    if src.name == "car" && h.ch == 0 && h.flags & FIRST != 0 {
-                        if let Some(status) = diag::auth_status(plain) {
-                            info!("car: AUTH_COMPLETE AuthResponse.status={status}");
-                            if status != 0 {
-                                return Err(format!(
-                                    "car rejected auth (AuthResponse.status={status}); the car refused the car-facing identity — present a valid, non-expired phone certificate (subject O=CarService) the car trusts"
-                                )
-                                .into());
-                            }
-                        } else if diag {
-                            diag::log_control(src.name, plain);
-                        }
+                    // Only the car side has a rewriter.
+                    if rw.is_some() && h.ch == 0 && h.flags & FIRST != 0 {
+                        car_control(plain, diag)?;
                     }
                     put(&mut dst.tls, &mut dst.out, h.ch, h.flags, h.total, plain)?;
                 }
@@ -307,7 +319,7 @@ fn pump(src: &mut Side, dst: &mut Side, mut rw: Option<&mut Rewriter>, plain: &m
 
 /// Big-endian u16 at `i`, or -1 when the frame is too short (diagnostic logging only).
 fn be16(b: &[u8], i: usize) -> i32 {
-    b.get(i..i + 2).map_or(-1, |v| i32::from(u16::from_be_bytes([v[0], v[1]])))
+    diag::be16(b, i).map_or(-1, i32::from)
 }
 
 pub async fn run(phone: std::net::TcpStream, car: std::net::TcpStream, certs: &Path, opts: Opts, diag: bool) -> Result<()> {
@@ -316,7 +328,7 @@ pub async fn run(phone: std::net::TcpStream, car: std::net::TcpStream, certs: &P
     }
     let mut car = Side::new("car", car, tls::server(certs)?, Stage::Request)?;
     let mut phone = Side::new("phone", phone, tls::client(certs)?, Stage::Wait)?;
-    let mut rw = Rewriter { patcher: Patcher::new(opts), asm: HashMap::new() };
+    let mut rw = Rewriter { patcher: Patcher::new(opts), asm: HashMap::new(), diag };
     let mut plain = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
@@ -482,12 +494,17 @@ mod tests {
         proxy.join().unwrap().unwrap();
     }
 
-    /// A non-zero car AuthResponse.status ends the session with an actionable error.
+    /// A non-zero car AuthResponse.status ends the session with an actionable error, also when ch0 is rewritten.
     #[test]
     fn car_auth_failure_is_reported() {
+        auth_failure(Opts::default());
+        auth_failure(Opts { dpi: 160, ..Opts::default() });
+    }
+
+    fn auth_failure(opts: Opts) {
         let (car_peer, car) = pair();
         let (phone_peer, phone) = pair();
-        let proxy = thread::spawn(move || crate::run(phone, car, &certs(), Opts::default(), false));
+        let proxy = thread::spawn(move || crate::run(phone, car, &certs(), opts, false));
         let phone = thread::spawn(move || {
             let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
             assert_eq!(p.recv().1, VERSION_REQ);
@@ -510,7 +527,7 @@ mod tests {
 
     /// Feeds unencrypted channel-0 frames (patched when dpi is set) to a Rewriter.
     fn reassemble(frames: &[(u8, u32, usize)]) -> Result<bool> {
-        let mut rw = Rewriter { patcher: Patcher::new(Opts { dpi: 160, ..Opts::default() }), asm: HashMap::new() };
+        let mut rw = Rewriter { patcher: Patcher::new(Opts { dpi: 160, ..Opts::default() }), asm: HashMap::new(), diag: false };
         let (mut src, mut dst) = (tls::server(&certs())?, tls::client(&certs())?);
         frames.iter().try_fold(false, |_, &(flags, total, len)| {
             let h = Header { ch: 0, flags, total, hlen: 0, len };

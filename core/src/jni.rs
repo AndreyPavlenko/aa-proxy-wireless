@@ -24,10 +24,8 @@ impl Log for Logcat {
         metadata.level() <= log::max_level()
     }
 
+    // The log macros already filter by max_level.
     fn log(&self, record: &Record) {
-        if !self.enabled(record.metadata()) {
-            return;
-        }
         // Android log priorities: VERBOSE=2 .. ERROR=6.
         let prio = match record.level() {
             Level::Trace => 2,

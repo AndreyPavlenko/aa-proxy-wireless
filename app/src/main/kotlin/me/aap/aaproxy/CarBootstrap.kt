@@ -68,7 +68,11 @@ class CarBootstrap(private val device: BluetoothDevice, private val ready: () ->
 			if (ready()) {
 				val s = device.createRfcommSocketToServiceRecord(AAW_UUID)
 				socket = s
-				if (closed.count == 0L) break
+				// close() may have run before the assignment
+				if (closed.count == 0L) {
+					s.close()
+					break
+				}
 				try {
 					Diag.log { "RFCOMM connecting" }
 					s.connect()
@@ -145,9 +149,9 @@ class CarBootstrap(private val device: BluetoothDevice, private val ready: () ->
 					}
 					START_REQ -> {
 						val ip = m.str(1)
-						val port = m.long(2)?.toInt()
-						if (ip.isNullOrEmpty() || port == null || port <= 0) throw IOException("invalid WifiStartRequest $ip:$port")
-						return ip to port
+						val port = m.long(2)
+						if (ip.isNullOrEmpty() || port == null || port !in 1..65535) throw IOException("invalid WifiStartRequest $ip:$port")
+						return ip to port.toInt()
 					}
 					else -> Diag.log { "Ignoring car frame ${f.id}" }
 				}
