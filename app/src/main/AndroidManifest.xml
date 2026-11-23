@@ -5,6 +5,10 @@
 	<uses-feature android:name="android.hardware.bluetooth" />
 	<uses-feature android:name="android.hardware.wifi" />
 
+	<permission
+		android:name="me.aap.aaproxy.permission.OVERLAY"
+		android:protectionLevel="normal" />
+
 	<uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
 	<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 	<uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
@@ -24,8 +28,17 @@
 	<uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
 	<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
+	<!-- Overlay.broadcast to manifest receivers, which require the permission. -->
+	<uses-permission android:name="me.aap.aaproxy.permission.OVERLAY" />
+
 	<queries>
 		<package android:name="com.google.android.projection.gearhead" />
+		<intent>
+			<action android:name="me.aap.aaproxy.action.STARTED" />
+		</intent>
+		<intent>
+			<action android:name="me.aap.aaproxy.action.STOPPED" />
+		</intent>
 	</queries>
 
 	<application

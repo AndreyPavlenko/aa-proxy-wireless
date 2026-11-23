@@ -2,6 +2,7 @@
 // Ported from aa-proxy-rs mitm.rs proxy() (Copyright (C) Mariusz Białończyk and aa-proxy-rs contributors), GPL-2.0-only.
 
 use crate::frame::{self, Header, ENCRYPTED, FIRST, LAST, MASK};
+use crate::overlay::{Codec, Overlay};
 use crate::patch::{Opts, Patcher};
 use crate::protos::ControlMessageType::MESSAGE_ENCAPSULATED_SSL;
 use crate::{diag, tls, Result};
@@ -148,7 +149,7 @@ impl Side {
     }
 }
 
-/// Delivers car->phone messages on channels the patcher wants reassembled and patched.
+/// Delivers car->phone messages reassembled on ch0, the overlay's video channel and channels the patcher wants patched.
 struct Rewriter {
     patcher: Patcher,
     /// Channel -> (FIRST frame flags, max length, plaintext so far).
@@ -165,6 +166,7 @@ impl Rewriter {
         src: &mut Connection,
         dst: &mut Connection,
         out: &mut Vec<u8>,
+        ov: &mut Overlay,
     ) -> Result<bool> {
         let first = h.flags & FIRST != 0;
         let mut e = match self.asm.entry(h.ch) {
@@ -176,7 +178,13 @@ impl Rewriter {
                 .into())
             }
             Entry::Occupied(e) => e,
-            Entry::Vacant(e) if first && self.patcher.wants(h.ch) => {
+            // Single-frame video messages (HU acks) are left to the caller's reused buffer.
+            Entry::Vacant(e)
+                if first
+                    && (h.ch == 0
+                        || (ov.video == Some(h.ch) && h.flags & LAST == 0)
+                        || self.patcher.wants(h.ch)) =>
+            {
                 // total is 0 on single-frame messages.
                 let max = match h.total as usize {
                     0 => MAX_MSG,
@@ -199,6 +207,9 @@ impl Rewriter {
             car_control(&msg, self.diag)?;
         }
         self.patcher.car_to_phone(h.ch, &mut msg)?;
+        if !ov.car(h.ch, &mut msg) {
+            return Ok(true);
+        }
         let base = flags & !MASK;
         for (kind, range) in frame::fragments(msg.len()) {
             put(dst, out, h.ch, base | kind, msg.len() as u32, &msg[range])?;
@@ -254,6 +265,37 @@ fn put(
     frame::end(out, at)
 }
 
+/// Appends the messages the overlay queued, on the video channel.
+fn inject(ov: &mut Overlay, car: &mut Side, phone: &mut Side) -> Result<()> {
+    let Some(ch) = ov.video else {
+        return Ok(());
+    };
+    ov.flush(
+        |m| {
+            frame::fragments(m.len()).try_for_each(|(kind, r)| {
+                put(
+                    &mut car.tls,
+                    &mut car.out,
+                    ch,
+                    ENCRYPTED | kind,
+                    m.len() as u32,
+                    &m[r],
+                )
+            })
+        },
+        |m| {
+            put(
+                &mut phone.tls,
+                &mut phone.out,
+                ch,
+                ENCRYPTED | FIRST | LAST,
+                0,
+                m,
+            )
+        },
+    )
+}
+
 /// Appends pending handshake records as one ENCAPSULATED_SSL control frame.
 fn ssl_out(tls: &mut Connection, out: &mut Vec<u8>) -> Result<()> {
     if !tls.wants_write() {
@@ -270,6 +312,7 @@ fn pump(
     src: &mut Side,
     dst: &mut Side,
     mut rw: Option<&mut Rewriter>,
+    ov: &mut Overlay,
     plain: &mut Vec<u8>,
     diag: bool,
 ) -> Result<bool> {
@@ -335,17 +378,25 @@ fn pump(
             Stage::Ready if dst.stage != Stage::Ready => break,
             Stage::Ready => {
                 let done = match rw.as_deref_mut() {
-                    Some(rw) => rw.frame(h, payload, &mut src.tls, &mut dst.tls, &mut dst.out)?,
+                    Some(rw) => {
+                        rw.frame(h, payload, &mut src.tls, &mut dst.tls, &mut dst.out, ov)?
+                    }
                     None => false,
                 };
                 if !done {
                     plain.clear();
                     open(&mut src.tls, h.flags, payload, plain)?;
-                    // Only the car side has a rewriter.
-                    if rw.is_some() && h.ch == 0 && h.flags & FIRST != 0 {
-                        car_control(plain, diag)?;
+                    // Only the car side has a rewriter; the overlay sees both directions.
+                    let fwd = match rw {
+                        Some(_) => ov.car(h.ch, plain),
+                        None => ov.phone(h, plain)?,
+                    };
+                    if fwd {
+                        put(&mut dst.tls, &mut dst.out, h.ch, h.flags, h.total, plain)?;
                     }
-                    put(&mut dst.tls, &mut dst.out, h.ch, h.flags, h.total, plain)?;
+                    if rw.is_none() {
+                        inject(ov, dst, src)?;
+                    }
                 }
             }
         }
@@ -366,6 +417,7 @@ pub async fn run(
     certs: &Path,
     opts: Opts,
     diag: bool,
+    codec: Option<Box<dyn Codec>>,
 ) -> Result<()> {
     if diag {
         diag::log_own_cert(certs);
@@ -377,17 +429,19 @@ pub async fn run(
         asm: HashMap::new(),
         diag,
     };
+    let mut ov = Overlay::new(codec);
     let mut plain = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         let rd = [car.can_read(&phone), phone.can_read(&car)];
-        // Readiness futures borrow the sockets immutably and are cancel-safe.
-        let timed = tokio::select! {
-            r = car.sock.readable(), if rd[0] => r.map(|_| false)?,
-            r = phone.sock.readable(), if rd[1] => r.map(|_| false)?,
-            r = car.sock.writable(), if car.pending() > 0 => r.map(|_| false)?,
-            r = phone.sock.writable(), if phone.pending() > 0 => r.map(|_| false)?,
-            _ = tick.tick() => true,
+        // Readiness futures borrow the sockets immutably and are cancel-safe; so is Notified.
+        let (timed, poll) = tokio::select! {
+            r = car.sock.readable(), if rd[0] => r.map(|_| (false, false))?,
+            r = phone.sock.readable(), if rd[1] => r.map(|_| (false, false))?,
+            r = car.sock.writable(), if car.pending() > 0 => r.map(|_| (false, false))?,
+            r = phone.sock.writable(), if phone.pending() > 0 => r.map(|_| (false, false))?,
+            _ = tick.tick() => (true, true),
+            _ = ov.woken() => (false, true),
         };
         if timed {
             let now = Instant::now();
@@ -404,13 +458,24 @@ pub async fn run(
         let phone_eof = rd[1] && !phone.read()?;
         // Until neither side progresses: a stage change on one side can unblock the other.
         loop {
-            let c = pump(&mut car, &mut phone, Some(&mut rw), &mut plain, diag)
-                .map_err(|e| format!("car: {e}"))?;
-            let p = pump(&mut phone, &mut car, None, &mut plain, diag)
+            let c = pump(
+                &mut car,
+                &mut phone,
+                Some(&mut rw),
+                &mut ov,
+                &mut plain,
+                diag,
+            )
+            .map_err(|e| format!("car: {e}"))?;
+            let p = pump(&mut phone, &mut car, None, &mut ov, &mut plain, diag)
                 .map_err(|e| format!("phone: {e}"))?;
             if !(c || p) {
                 break;
             }
+        }
+        if poll {
+            ov.poll(Instant::now());
+            inject(&mut ov, &mut car, &mut phone)?;
         }
         car.flush()?;
         phone.flush()?;
@@ -526,7 +591,8 @@ mod tests {
     fn session_relays_both_ways() {
         let (car_peer, car) = pair();
         let (phone_peer, phone) = pair();
-        let proxy = thread::spawn(move || crate::run(phone, car, &certs(), Opts::default(), false));
+        let proxy =
+            thread::spawn(move || crate::run(phone, car, &certs(), Opts::default(), false, None));
         let phone = thread::spawn(move || {
             let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
             assert_eq!(p.recv().1, VERSION_REQ);
@@ -581,7 +647,7 @@ mod tests {
     fn auth_failure(opts: Opts) {
         let (car_peer, car) = pair();
         let (phone_peer, phone) = pair();
-        let proxy = thread::spawn(move || crate::run(phone, car, &certs(), opts, false));
+        let proxy = thread::spawn(move || crate::run(phone, car, &certs(), opts, false, None));
         let phone = thread::spawn(move || {
             let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
             assert_eq!(p.recv().1, VERSION_REQ);
@@ -616,6 +682,7 @@ mod tests {
             diag: false,
         };
         let (mut src, mut dst) = (tls::server(&certs())?, tls::client(&certs())?);
+        let mut ov = Overlay::new(None);
         frames.iter().try_fold(false, |_, &(flags, total, len)| {
             let h = Header {
                 ch: 0,
@@ -624,7 +691,14 @@ mod tests {
                 hlen: 0,
                 len,
             };
-            rw.frame(h, &vec![0; len], &mut src, &mut dst, &mut Vec::new())
+            rw.frame(
+                h,
+                &vec![0; len],
+                &mut src,
+                &mut dst,
+                &mut Vec::new(),
+                &mut ov,
+            )
         })
     }
 
@@ -654,7 +728,7 @@ mod tests {
         let (car_peer, car) = pair();
         let (_phone_peer, phone) = pair();
         drop(car_peer);
-        let err = crate::run(phone, car, &certs(), Opts::default(), false).unwrap_err();
+        let err = crate::run(phone, car, &certs(), Opts::default(), false, None).unwrap_err();
         assert_eq!(err.to_string(), "car disconnected during handshake");
     }
 
@@ -663,7 +737,7 @@ mod tests {
         let (car_peer, car) = pair();
         let (_phone_peer, phone) = pair();
         Peer::new(car_peer, tls::client(&certs()).unwrap()).send(0, FIRST | LAST, 0, VERSION_REQ);
-        let err = crate::run(phone, car, &certs(), Opts::default(), false).unwrap_err();
+        let err = crate::run(phone, car, &certs(), Opts::default(), false, None).unwrap_err();
         assert_eq!(
             err.to_string(),
             "car disconnected: phone sent no version response"

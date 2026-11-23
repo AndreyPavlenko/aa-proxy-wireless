@@ -36,7 +36,7 @@ class Prefs(
         set(v) = sp.edit { putInt("dpi", v) }
     var noTapRestriction by flag()
     var videoInMotion by flag()
-    var developerMode by flag()
+    var developerMode by flag(true)
     var diag by flag()
     var autoUpdate by flag()
 
@@ -46,12 +46,12 @@ class Prefs(
                 (if (videoInMotion) Native.FLAG_VIDEO_IN_MOTION else 0) or
                 (if (developerMode) Native.FLAG_DEVELOPER_MODE else 0)
 
-    private fun flag() =
+    private fun flag(default: Boolean = false) =
         object : ReadWriteProperty<Any?, Boolean> {
             override fun getValue(
                 thisRef: Any?,
                 property: KProperty<*>,
-            ) = sp.getBoolean(property.name, false)
+            ) = sp.getBoolean(property.name, default)
 
             override fun setValue(
                 thisRef: Any?,

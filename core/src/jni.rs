@@ -1,10 +1,11 @@
-//! JNI entry point for `me.aap.aaproxy.Native` and logcat logging.
+//! JNI entry points for `me.aap.aaproxy.Native`, `me.aap.aaproxy.Overlay` upcalls and logcat logging.
 
+use crate::overlay::{self, Codec, FAILED, HDR};
 use crate::Opts;
-use jni::objects::{JClass, JString};
-use jni::sys::{jint, jstring};
-use jni::JNIEnv;
-use log::{Level, LevelFilter, Log, Metadata, Record};
+use jni::objects::{GlobalRef, JByteBuffer, JClass, JString};
+use jni::sys::{jboolean, jint, jlong, jstring};
+use jni::{JNIEnv, JavaVM};
+use log::{warn, Level, LevelFilter, Log, Metadata, Record};
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::net::TcpStream;
 use std::os::fd::FromRawFd;
@@ -57,6 +58,137 @@ fn init_log() {
     });
 }
 
+/// Transcoder backed by the static methods of `me.aap.aaproxy.Overlay`, called on the session thread.
+struct Jni {
+    vm: JavaVM,
+    class: GlobalRef,
+}
+
+impl Jni {
+    /// Runs one upcall in its own local frame (`Native.run` never returns during a session);
+    /// None, logged, on failure or a Java exception.
+    fn call<T>(
+        &self,
+        name: &str,
+        f: impl FnOnce(&mut JNIEnv, &JClass) -> jni::errors::Result<T>,
+    ) -> Option<T> {
+        let mut env = self.vm.get_env().ok()?;
+        let class = <&JClass>::from(self.class.as_obj());
+        let res = env.with_local_frame(4, |env| f(env, class));
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_describe();
+            let _ = env.exception_clear();
+        }
+        res.map_err(|e| warn!("overlay: {name}: {e}")).ok()
+    }
+}
+
+impl Codec for Jni {
+    fn start(
+        &mut self,
+        gen: i32,
+        cfg: &[u8],
+        (w, h): (i32, i32),
+        fps: i32,
+        bitrate: i32,
+        [vx, vy, vw, vh]: [i32; 4],
+    ) -> bool {
+        self.call("start", |env, class| {
+            let cfg = env.byte_array_from_slice(cfg)?;
+            let args = [
+                gen.into(),
+                (&cfg).into(),
+                w.into(),
+                h.into(),
+                fps.into(),
+                bitrate.into(),
+                vx.into(),
+                vy.into(),
+                vw.into(),
+                vh.into(),
+            ];
+            env.call_static_method(class, "start", "(I[BIIIIIIII)Z", &args)?
+                .z()
+        })
+        .unwrap_or(false)
+    }
+
+    fn input(&mut self, au: &[u8], pts_us: i64, key: bool) -> bool {
+        self.call("input", |env, class| {
+            // SAFETY: Kotlin copies the buffer during the call, which `au` outlives; it never writes to it.
+            let buf = unsafe { env.new_direct_byte_buffer(au.as_ptr().cast_mut(), au.len()) }?;
+            env.call_static_method(
+                class,
+                "input",
+                "(Ljava/nio/ByteBuffer;JZ)V",
+                &[(&buf).into(), pts_us.into(), key.into()],
+            )
+            .map(drop)
+        })
+        .is_some()
+    }
+
+    fn stop(&mut self) {
+        self.call("stop", |env, class| {
+            env.call_static_method(class, "stop", "()V", &[]).map(drop)
+        });
+    }
+
+    fn screen(&mut self, (w, h): (i32, i32), [vx, vy, vw, vh]: [i32; 4], dpi: i32) {
+        self.call("screen", |env, class| {
+            let args = [w, h, vx, vy, vw, vh, dpi].map(Into::into);
+            env.call_static_method(class, "screen", "(IIIIIII)V", &args)
+                .map(drop)
+        });
+    }
+}
+
+/// Sets whether the overlay is wanted and wakes the current session.
+#[no_mangle]
+pub extern "system" fn Java_me_aap_aaproxy_Native_overlay(
+    _env: JNIEnv,
+    _class: JClass,
+    on: jboolean,
+) {
+    let _ = catch_unwind(|| overlay::want(on != 0));
+}
+
+/// One encoder output; copies `[off, off+len)` of the direct `buf`. Called on a codec thread.
+#[no_mangle]
+pub extern "system" fn Java_me_aap_aaproxy_Native_overlayOutput(
+    env: JNIEnv,
+    _class: JClass,
+    gen: jint,
+    buf: JByteBuffer,
+    off: jint,
+    len: jint,
+    pts_us: jlong,
+    flags: jint,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let data = (flags & FAILED == 0)
+            .then(|| {
+                let ptr = env.get_direct_buffer_address(&buf).ok()?;
+                let cap = env.get_direct_buffer_capacity(&buf).ok()?;
+                let (off, len) = (usize::try_from(off).ok()?, usize::try_from(len).ok()?);
+                (off.checked_add(len)? <= cap).then(|| {
+                    // The message header goes in front, so the frame is copied once.
+                    let mut v = Vec::with_capacity(HDR + len);
+                    v.resize(HDR, 0);
+                    // SAFETY: the range lies within the buffer's capacity, which Kotlin keeps alive during the call.
+                    v.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr.add(off), len) });
+                    v
+                })
+            })
+            .flatten();
+        if data.is_none() && flags & FAILED == 0 {
+            warn!("overlay: bad output buffer");
+        }
+        // Without data, output() reports FAILED.
+        overlay::output(gen, data.unwrap_or_default(), pts_us, flags);
+    }));
+}
+
 /// Runs one session; takes ownership of both fds. Returns null on success, else the error text.
 #[no_mangle]
 pub extern "system" fn Java_me_aap_aaproxy_Native_run(
@@ -77,6 +209,21 @@ pub extern "system" fn Java_me_aap_aaproxy_Native_run(
             TcpStream::from_raw_fd(car_fd),
         )
     };
+    // App classes resolve only from a Java-initiated call like this one.
+    let codec = env
+        .find_class("me/aap/aaproxy/Overlay")
+        .and_then(|c| {
+            Ok(Jni {
+                class: env.new_global_ref(c)?,
+                vm: env.get_java_vm()?,
+            })
+        })
+        .map_err(|e| {
+            let _ = env.exception_clear();
+            warn!("overlay unavailable: {e}");
+        })
+        .ok()
+        .map(|j| Box::new(j) as Box<dyn Codec>);
     let res = match env.get_string(&cert_dir).map(String::from) {
         Ok(dir) => catch_unwind(AssertUnwindSafe(|| {
             crate::run(
@@ -85,6 +232,7 @@ pub extern "system" fn Java_me_aap_aaproxy_Native_run(
                 Path::new(&dir),
                 Opts::from_flags(dpi, flags),
                 diag != 0,
+                codec,
             )
             .map_err(|e| e.to_string())
         }))

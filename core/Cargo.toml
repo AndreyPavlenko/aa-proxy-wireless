@@ -12,7 +12,7 @@ crate-type = ["cdylib", "rlib"]
 log = "0.4"
 protobuf = "3.7"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging", "prefer-post-quantum"] }
-tokio = { version = "1", features = ["rt", "net", "io-util", "time", "macros"] }
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "macros", "sync"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { version = "=0.21.1", default-features = false }

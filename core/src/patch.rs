@@ -100,6 +100,11 @@ fn put<T: PartialEq>(f: &mut Option<T>, v: T) -> bool {
     changed
 }
 
+/// The car's main video sink.
+pub fn main_video(m: &MediaSinkService) -> bool {
+    m.display_type() == DisplayType::DISPLAY_TYPE_MAIN && !m.video_configs.is_empty()
+}
+
 fn patch_sdr(o: Opts, sensor: &mut Option<u8>, sdr: &mut ServiceDiscoveryResponse) -> bool {
     let mut changed = false;
 
@@ -109,9 +114,7 @@ fn patch_sdr(o: Opts, sensor: &mut Option<u8>, sdr: &mut ServiceDiscoveryRespons
             .services
             .iter_mut()
             .filter_map(|s| s.media_sink_service.as_mut())
-            .find(|m| {
-                m.display_type() == DisplayType::DISPLAY_TYPE_MAIN && !m.video_configs.is_empty()
-            })
+            .find(|m| main_video(m))
         {
             for c in &mut sink.video_configs {
                 let prev = (c.density(), c.real_density());

@@ -11,6 +11,7 @@ import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Handler
@@ -84,6 +85,8 @@ class ProxyService : Service() {
     override fun onCreate() {
         super.onCreate()
         Diag.update(this)
+        Overlay.app = application
+        registerReceiver(Overlay.receiver, IntentFilter(Overlay.ACTION), Overlay.PERMISSION, null, Context.RECEIVER_EXPORTED)
     }
 
     override fun onStartCommand(
@@ -120,6 +123,9 @@ class ProxyService : Service() {
 
     override fun onDestroy() {
         handler.removeCallbacks(stopSoon)
+        unregisterReceiver(Overlay.receiver)
+        Overlay.hide()
+        Overlay.broadcast(this, Intent(Overlay.ACTION_STOPPED))
         synchronized(open) { stop.countDown() }
         closeAll()
         super.onDestroy()

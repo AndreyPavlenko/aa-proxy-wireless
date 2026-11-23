@@ -1,0 +1,1381 @@
+//! On-demand video overlay: while wanted, phone H.264 goes through a platform transcoder (decode,
+//! composite, encode) and the encoder output to the car. Switches happen only at phone IDRs,
+//! which a video focus toggle forces.
+//! SPDX-License-Identifier: GPL-2.0-only
+//! Keyframe toggle ported from aa-proxy-rs (src/display.rs) by Mariusz Białończyk and contributors.
+
+use crate::frame::{Header, FIRST, LAST};
+use crate::h264;
+use crate::patch;
+use crate::protos::ControlMessageType::MESSAGE_SERVICE_DISCOVERY_RESPONSE;
+use crate::protos::MediaMessageId::*;
+use crate::protos::VideoFocusMode::*;
+use crate::protos::*;
+use log::{info, warn};
+use protobuf::Message;
+use std::collections::VecDeque;
+use std::mem::{replace, take};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
+use tokio::sync::futures::Notified;
+use tokio::sync::Notify;
+
+/// Output flags.
+pub const KEY: i32 = 1;
+pub const PARAMS: i32 = 2;
+pub const FAILED: i32 = 4;
+/// DATA message header: id and AA timestamp. Outputs reserve it in front of the AU.
+pub const HDR: usize = 10;
+
+const DATA: u16 = MEDIA_MESSAGE_DATA as u16;
+const CFG: u16 = MEDIA_MESSAGE_CODEC_CONFIG as u16;
+const SETUP: u16 = MEDIA_MESSAGE_SETUP as u16;
+const START: u16 = MEDIA_MESSAGE_START as u16;
+const STOP: u16 = MEDIA_MESSAGE_STOP as u16;
+const ACK: u16 = MEDIA_MESSAGE_ACK as u16;
+const FOCUS: u16 = MEDIA_MESSAGE_VIDEO_FOCUS_NOTIFICATION as u16;
+const SDR: u16 = MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16;
+
+/// Wait for the IDR of a switch; the toggle repeats after it.
+const DEADLINE: Duration = Duration::from_secs(3);
+const COOLDOWN: Duration = Duration::from_secs(1);
+const WINDOW: Duration = Duration::from_secs(4);
+const MAX_AU: usize = 8 << 20;
+/// An AU in the transcoder longer than this means it stalled.
+const STALL: Duration = Duration::from_secs(1);
+/// Minimal input pts step; outputs between steps are redraws.
+const STEP: i64 = 1000;
+const RATES: (i32, i32) = (2_000_000, 40_000_000);
+
+static WANT: AtomicBool = AtomicBool::new(false);
+static GEN: AtomicI32 = AtomicI32::new(1);
+static INBOX: Mutex<Weak<Inbox>> = Mutex::new(Weak::new());
+
+/// Hardware transcoder. Outputs arrive through `output`, tagged with the `gen` given to `start`.
+pub trait Codec {
+    /// `cfg`: phone Annex-B SPS+PPS; `view`: visible (x, y, w, h) in video pixels.
+    /// Asynchronous: later failures arrive as a FAILED output.
+    fn start(
+        &mut self,
+        gen: i32,
+        cfg: &[u8],
+        size: (i32, i32),
+        fps: i32,
+        bitrate: i32,
+        view: [i32; 4],
+    ) -> bool;
+    /// `au` is valid only during the call; `key`: a phone IDR. False on failure.
+    fn input(&mut self, au: &[u8], pts_us: i64, key: bool) -> bool;
+    /// Idempotent.
+    fn stop(&mut self);
+    /// The car's video geometry became known or changed.
+    fn screen(&mut self, _size: (i32, i32), _view: [i32; 4], _dpi: i32) {}
+}
+
+#[derive(Default)]
+struct Inbox {
+    q: Mutex<VecDeque<Out>>,
+    wake: Notify,
+}
+
+struct Out {
+    gen: i32,
+    data: Vec<u8>,
+    pts: i64,
+    flags: i32,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sets whether the overlay is wanted (persists across sessions) and wakes the session.
+pub fn want(on: bool) {
+    WANT.store(on, Relaxed);
+    if let Some(i) = lock(&INBOX).upgrade() {
+        i.wake.notify_one();
+    }
+}
+
+/// Queues one encoder output for the session; any thread. `data`: HDR reserved bytes, then the output.
+pub fn output(gen: i32, data: Vec<u8>, pts: i64, flags: i32) {
+    let flags = if data.len() < HDR {
+        flags | FAILED
+    } else {
+        flags
+    };
+    if let Some(i) = lock(&INBOX).upgrade() {
+        lock(&i.q).push_back(Out {
+            gen,
+            data,
+            pts,
+            flags,
+        });
+        i.wake.notify_one();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum State {
+    Pass,
+    /// Waiting for the IDR to switch in at.
+    Starting,
+    Active,
+    /// Waiting for the IDR to switch back at.
+    Stopping,
+    /// Transcoder failed; waiting for the IDR to switch back at.
+    Recover,
+}
+
+/// Session-scoped switch between pass-through and transcoding of the phone's main video.
+/// Every phone video media message gets exactly one ack: the HU's for it or its 1:1 replacement, else a synthesized one.
+pub(crate) struct Overlay {
+    codec: Option<Box<dyn Codec>>,
+    inbox: Arc<Inbox>,
+    state: State,
+    /// Deadline of the current switch: the toggle repeats, or Starting gives up.
+    until: Instant,
+    retried: bool,
+    /// Set by a failed switch; cleared when the overlay is unwanted.
+    latched: bool,
+    pub video: Option<u8>,
+    /// Per video config: (fps, width margin, height margin).
+    configs: Vec<(i32, i32, i32, i32)>,
+    h264: bool,
+    index: usize,
+    session: i32,
+    focus: VideoFocusMode,
+    /// Latest phone SPS+PPS, its frame size and level_idc.
+    cfg: Vec<u8>,
+    size: (i32, i32),
+    level: u8,
+    /// Last geometry passed to `Codec::screen`.
+    screen: ((i32, i32), [i32; 4], i32),
+    /// Encoder SPS+PPS, patched for zero latency.
+    enc: Vec<u8>,
+    /// Active transcoder generation; 0 if none.
+    gen: i32,
+    t0: Instant,
+    pts: i64,
+    /// AA timestamp of the last matched output.
+    ts: [u8; 8],
+    /// (pts, AA timestamp) of AUs handed to the transcoder.
+    fifo: VecDeque<(i64, [u8; 8])>,
+    /// FIFO front pts and the poll that first saw it.
+    seen: (i64, Instant),
+    /// Phone CODEC_CONFIG awaiting its 1:1 replacement.
+    held: Option<Vec<u8>>,
+    /// Phone params to prepend to the next AU for the decoder.
+    pre: Vec<u8>,
+    /// HU acks to drop, one per unmatched output.
+    swallow: u32,
+    /// Synthesized acks not yet sent.
+    acks: u32,
+    /// Current phone video message, if collected rather than forwarded.
+    asm: Option<Vec<u8>>,
+    /// Current DATA message has an IDR.
+    idr: bool,
+    /// A forwarded phone video message is partially relayed.
+    busy: bool,
+    /// A toggle waits for the cooldown.
+    due: bool,
+    toggled: Option<Instant>,
+    /// Pass bitrate window start and DATA bytes since.
+    window: Instant,
+    bytes: usize,
+    bitrate: i32,
+    /// Whole messages queued to the car and to the phone.
+    car: Vec<Vec<u8>>,
+    phone: Vec<Vec<u8>>,
+}
+
+fn projected(f: VideoFocusMode) -> bool {
+    matches!(
+        f,
+        VIDEO_FOCUS_PROJECTED | VIDEO_FOCUS_PROJECTED_NO_INPUT_FOCUS
+    )
+}
+
+fn has_sps(au: &[u8]) -> bool {
+    h264::nals(au).any(|n| h264::nal_type(n) == h264::NAL_SPS)
+}
+
+fn encode(id: u16, m: &impl Message) -> Vec<u8> {
+    let mut v = id.to_be_bytes().to_vec();
+    // Cannot fail: required fields are always set.
+    let _ = m.write_to_vec(&mut v);
+    v
+}
+
+impl Overlay {
+    pub fn new(codec: Option<Box<dyn Codec>>) -> Self {
+        let inbox = Arc::<Inbox>::default();
+        // Only a session that can transcode gets woken.
+        if codec.is_some() {
+            *lock(&INBOX) = Arc::downgrade(&inbox);
+        }
+        let now = Instant::now();
+        Self {
+            codec,
+            inbox,
+            state: State::Pass,
+            until: now,
+            retried: false,
+            latched: false,
+            video: None,
+            configs: Vec::new(),
+            h264: false,
+            index: 0,
+            session: 0,
+            focus: VIDEO_FOCUS_PROJECTED,
+            cfg: Vec::new(),
+            size: (0, 0),
+            level: 0,
+            screen: Default::default(),
+            enc: Vec::new(),
+            gen: 0,
+            t0: now,
+            pts: 0,
+            ts: [0; 8],
+            fifo: VecDeque::new(),
+            seen: (0, now),
+            held: None,
+            pre: Vec::new(),
+            swallow: 0,
+            acks: 0,
+            asm: None,
+            idr: false,
+            busy: false,
+            due: false,
+            toggled: None,
+            window: now,
+            bytes: 0,
+            bitrate: 8_000_000,
+            car: Vec::new(),
+            phone: Vec::new(),
+        }
+    }
+
+    /// Completes when outputs or a want change are pending.
+    pub fn woken(&self) -> Notified<'_> {
+        self.inbox.wake.notified()
+    }
+
+    /// One phone->car frame; true to relay it as is.
+    pub fn phone(&mut self, h: Header, plain: &[u8]) -> crate::Result<bool> {
+        if self.video != Some(h.ch) {
+            return Ok(true);
+        }
+        let last = h.flags & LAST != 0;
+        if h.flags & FIRST != 0 {
+            if self.asm.is_some() {
+                return Err(format!(
+                    "channel {}: new message before the previous one ended",
+                    h.ch
+                )
+                .into());
+            }
+            let collect = match plain.first_chunk().map(|b| u16::from_be_bytes(*b)) {
+                // Pass gets the phone cfg from CODEC_CONFIG only.
+                Some(DATA) if self.state == State::Pass => {
+                    self.bytes += plain.len().max(h.total as usize);
+                    false
+                }
+                Some(DATA) => {
+                    let au = plain.get(HDR..).unwrap_or_default();
+                    self.idr = h264::has_idr(au);
+                    if self.idr {
+                        self.cache(au);
+                    }
+                    self.idr || self.state != State::Starting
+                }
+                Some(CFG) => true,
+                Some(id) => {
+                    if last {
+                        self.control(id, &plain[2..]);
+                    }
+                    false
+                }
+                None => false,
+            };
+            self.asm = collect.then(|| Vec::with_capacity((h.total as usize).min(MAX_AU)));
+        }
+        let Some(msg) = &mut self.asm else {
+            self.busy = !last;
+            return Ok(true);
+        };
+        msg.extend_from_slice(plain);
+        if msg.len() > MAX_AU {
+            return Err(format!("channel {}: message exceeds {MAX_AU} bytes", h.ch).into());
+        }
+        if let Some(msg) = self.asm.take_if(|_| last) {
+            self.message(msg);
+        }
+        Ok(false)
+    }
+
+    /// One complete car->phone message; false to drop it.
+    pub fn car(&mut self, ch: u8, msg: &mut Vec<u8>) -> bool {
+        let Some(id) = msg.first_chunk().map(|b| u16::from_be_bytes(*b)) else {
+            return true;
+        };
+        match id {
+            SDR if ch == 0 => {
+                let Ok(sdr) = ServiceDiscoveryResponse::parse_from_bytes(&msg[2..]) else {
+                    return true;
+                };
+                if let Some(s) = sdr
+                    .services
+                    .iter()
+                    .find(|s| patch::main_video(&s.media_sink_service))
+                {
+                    self.video = u8::try_from(s.id()).ok();
+                    let fps60 = Some(VideoFrameRateType::VIDEO_FPS_60.into());
+                    self.configs = s
+                        .media_sink_service
+                        .video_configs
+                        .iter()
+                        .map(|c| {
+                            let fps = if c.frame_rate == fps60 { 60 } else { 30 };
+                            let (wm, hm) = (c.width_margin() as i32, c.height_margin() as i32);
+                            (fps, wm, hm, c.density() as i32)
+                        })
+                        .collect();
+                    info!("overlay: video channel {:?}", self.video);
+                }
+            }
+            FOCUS if self.video == Some(ch) => {
+                if let Ok(n) = VideoFocusNotification::parse_from_bytes(&msg[2..]) {
+                    self.focus = n.focus();
+                }
+            }
+            ACK if self.video == Some(ch) && self.swallow > 0 => {
+                if let Ok(mut a) = Ack::parse_from_bytes(&msg[2..]) {
+                    let n = a.ack.unwrap_or(1);
+                    let k = n.min(self.swallow);
+                    self.swallow -= k;
+                    if n == k {
+                        // An ack of 0 stays as is.
+                        return n == 0;
+                    }
+                    a.set_ack(n - k);
+                    a.receive_timestamp_ns.truncate((n - k) as usize);
+                    *msg = encode(ACK, &a);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Processes outputs, want changes and deadlines.
+    pub fn poll(&mut self, now: Instant) {
+        let outs = take(&mut *lock(&self.inbox.q));
+        outs.into_iter().for_each(|o| self.output(o, now));
+        if let Some(&(pts, _)) = self.fifo.front() {
+            if self.seen.0 != pts {
+                self.seen = (pts, now);
+            } else if now.saturating_duration_since(self.seen.1) > STALL {
+                warn!("overlay: transcoder stalled");
+                self.recover(now);
+            }
+        }
+        let want = WANT.load(Relaxed);
+        self.latched &= want;
+        match self.state {
+            State::Pass if self.wanted() => {
+                info!("overlay: switching in");
+                self.toggle(now);
+                self.starting(now);
+            }
+            State::Pass => {
+                let e = now.saturating_duration_since(self.window);
+                if e >= WINDOW {
+                    if self.bytes > 0 {
+                        // bits/s x 5/4
+                        let rate = self.bytes as f64 * 10.0 / e.as_secs_f64();
+                        self.bitrate = (rate as i32).clamp(RATES.0, RATES.1);
+                    }
+                    self.window = now;
+                    self.bytes = 0;
+                }
+            }
+            State::Starting if !want => self.abort(false),
+            State::Active if !want => {
+                info!("overlay: switching out");
+                self.toggle(now);
+                self.state = State::Stopping;
+                self.until = now + DEADLINE;
+            }
+            State::Stopping if want => {
+                info!("overlay: staying in");
+                self.acks += u32::from(self.held.take().is_some());
+                self.state = State::Active;
+            }
+            State::Starting | State::Stopping | State::Recover if now >= self.until => {
+                self.until = now + DEADLINE;
+                if self.state == State::Starting && replace(&mut self.retried, true) {
+                    warn!("overlay: no IDR from the phone");
+                    self.abort(true);
+                } else {
+                    self.toggle(now);
+                }
+            }
+            _ => {}
+        }
+        self.kick(now);
+    }
+
+    /// Hands out queued messages; car-bound ones only between forwarded messages.
+    pub fn flush(
+        &mut self,
+        car: impl FnMut(&[u8]) -> crate::Result<()>,
+        phone: impl FnMut(&[u8]) -> crate::Result<()>,
+    ) -> crate::Result<()> {
+        if self.acks > 0 {
+            let mut a = Ack::new();
+            a.set_session_id(self.session);
+            a.set_ack(take(&mut self.acks));
+            self.phone.push(encode(ACK, &a));
+        }
+        self.phone.iter().map(Vec::as_slice).try_for_each(phone)?;
+        self.phone.clear();
+        if !self.busy {
+            self.car.iter().map(Vec::as_slice).try_for_each(car)?;
+            self.car.clear();
+        }
+        Ok(())
+    }
+
+    fn wanted(&self) -> bool {
+        WANT.load(Relaxed)
+            && !self.latched
+            && self.video.is_some()
+            && self.h264
+            && !self.cfg.is_empty()
+            && projected(self.focus)
+            && self.codec.is_some()
+    }
+
+    fn starting(&mut self, now: Instant) {
+        self.state = State::Starting;
+        self.until = now + DEADLINE;
+        self.retried = false;
+    }
+
+    fn pass(&mut self) {
+        self.state = State::Pass;
+        self.window = Instant::now();
+        self.bytes = 0;
+    }
+
+    /// Phone SETUP/START/STOP.
+    fn control(&mut self, id: u16, body: &[u8]) {
+        match id {
+            SETUP => {
+                self.h264 = Setup::parse_from_bytes(body)
+                    .is_ok_and(|s| s.type_() == MediaCodecType::MEDIA_CODEC_VIDEO_H264_BP)
+            }
+            START => {
+                let Ok(s) = Start::parse_from_bytes(body) else {
+                    return;
+                };
+                self.session = s.session_id();
+                self.index = s.configuration_index() as usize;
+                // A fresh media session sends CODEC_CONFIG and an IDR by itself.
+                if self.state == State::Pass && self.wanted() {
+                    info!("overlay: switching in at media start");
+                    self.starting(Instant::now());
+                }
+            }
+            // The media session is over: nothing in flight gets acked.
+            STOP => {
+                if self.state != State::Pass {
+                    info!("overlay: media stopped");
+                }
+                self.fifo.clear();
+                self.held = None;
+                self.swallow = 0;
+                self.halt();
+                self.pass();
+            }
+            _ => {}
+        }
+    }
+
+    /// One complete collected phone message: CODEC_CONFIG or DATA.
+    fn message(&mut self, msg: Vec<u8>) {
+        if msg.starts_with(&CFG.to_be_bytes()) {
+            self.cache(&msg[2..]);
+            match self.state {
+                State::Pass => self.car.push(msg),
+                State::Active => {
+                    self.pre = msg[2..].to_vec();
+                    self.acks += 1;
+                }
+                State::Stopping => {
+                    self.pre = msg[2..].to_vec();
+                    self.hold(msg);
+                }
+                State::Starting | State::Recover => self.hold(msg),
+            }
+            return;
+        }
+        match self.state {
+            State::Pass => self.car.push(msg),
+            // Malformed: no header.
+            _ if msg.len() < HDR => self.acks += 1,
+            State::Starting => self.switch_in(msg),
+            State::Active => self.transcode(msg),
+            State::Stopping if !self.idr => self.transcode(msg),
+            State::Recover if !self.idr => self.acks += 1,
+            State::Stopping | State::Recover => self.switch_back(msg),
+        }
+    }
+
+    fn switch_in(&mut self, msg: Vec<u8>) {
+        let gen = GEN.fetch_add(1, Relaxed);
+        let (fps, view, _) = self.view();
+        let (w, h) = self.size;
+        // The decoder must not hold frames for reordering.
+        let mut cfg = Vec::new();
+        h264::zero_latency(&self.cfg, &mut cfg, u8::MAX);
+        if !self
+            .codec
+            .as_mut()
+            .is_some_and(|c| c.start(gen, &cfg, self.size, fps, self.bitrate, view))
+        {
+            warn!("overlay: transcoder start failed");
+            self.abort(true);
+            self.car.push(msg);
+            return;
+        }
+        info!(
+            "overlay: transcoding {w}x{h} {fps} fps {} kbit/s",
+            self.bitrate / 1000
+        );
+        self.gen = gen;
+        self.state = State::Active;
+        if let Some(held) = &self.held {
+            self.pre = held[2..].to_vec();
+        }
+        self.transcode(msg);
+    }
+
+    fn transcode(&mut self, msg: Vec<u8>) {
+        self.pts = (self.t0.elapsed().as_micros() as i64).max(self.pts + STEP);
+        self.fifo
+            .push_back((self.pts, msg[2..HDR].try_into().unwrap_or_default()));
+        let (au, key) = (&msg[HDR..], self.idr);
+        let ok = match self.codec.as_mut() {
+            Some(c) if self.pre.is_empty() && !key => c.input(au, self.pts, key),
+            // Only cfg and IDR AUs carry an SPS to patch; P-frames are not scanned.
+            Some(c) => {
+                let mut buf = Vec::with_capacity(self.pre.len() + au.len() + 16);
+                h264::zero_latency(&take(&mut self.pre), &mut buf, u8::MAX);
+                if key {
+                    h264::zero_latency(au, &mut buf, u8::MAX);
+                } else {
+                    buf.extend_from_slice(au);
+                }
+                c.input(&buf, self.pts, key)
+            }
+            None => false,
+        };
+        if !ok {
+            warn!("overlay: transcoder input failed");
+            self.recover(Instant::now());
+        }
+    }
+
+    fn recover(&mut self, now: Instant) {
+        self.halt();
+        self.toggle(now);
+        self.state = State::Recover;
+        self.until = now + DEADLINE;
+    }
+
+    /// Stops the transcoder and synth-acks the AUs it holds; its outputs are dropped from now on.
+    fn halt(&mut self) {
+        if let Some(c) = self.codec.as_mut().filter(|_| self.gen != 0) {
+            c.stop();
+        }
+        self.acks += self.fifo.len() as u32;
+        self.fifo.clear();
+        self.gen = 0;
+        self.pre.clear();
+    }
+
+    /// Back to pass-through at the phone IDR `msg`.
+    fn switch_back(&mut self, msg: Vec<u8>) {
+        info!("overlay: passing through");
+        self.halt();
+        self.latched |= self.state == State::Recover;
+        self.car.extend(self.held.take());
+        let au = &msg[HDR..];
+        self.car.push(if has_sps(au) {
+            msg
+        } else {
+            [&msg[..HDR], &self.cfg, au].concat()
+        });
+        self.pass();
+    }
+
+    /// Gives up switching in.
+    fn abort(&mut self, latch: bool) {
+        self.car.extend(self.held.take());
+        self.latched |= latch;
+        self.pass();
+    }
+
+    fn hold(&mut self, msg: Vec<u8>) {
+        self.acks += u32::from(self.held.replace(msg).is_some());
+    }
+
+    /// Caches the SPS+PPS in `buf` if it has a parsable SPS.
+    fn cache(&mut self, buf: &[u8]) {
+        let p = h264::params(buf);
+        let sps = h264::nals(&p)
+            .find(|n| h264::nal_type(n) == h264::NAL_SPS)
+            .and_then(|n| Some((h264::sps_size(n)?, *n.get(3)?)));
+        if let Some(((w, h), level)) = sps {
+            self.size = (w as i32, h as i32);
+            self.level = level;
+            self.cfg = p;
+            let (_, view, dpi) = self.view();
+            let screen = (self.size, view, dpi);
+            if self.screen != screen {
+                self.screen = screen;
+                if let Some(c) = self.codec.as_mut() {
+                    c.screen(self.size, view, dpi);
+                }
+            }
+        }
+    }
+
+    /// FPS, visible (x, y, w, h) and density of the current video config.
+    fn view(&self) -> (i32, [i32; 4], i32) {
+        let (fps, wm, hm, dpi) = self
+            .configs
+            .get(self.index)
+            .copied()
+            .unwrap_or((30, 0, 0, 0));
+        let (w, h) = self.size;
+        (fps, [wm / 2, hm / 2, w - wm, h - hm], dpi)
+    }
+
+    fn output(&mut self, o: Out, now: Instant) {
+        // gen 0 (none) never matches.
+        if o.gen != self.gen {
+            return;
+        }
+        if o.flags & FAILED != 0 {
+            warn!("overlay: transcoder failed");
+            return self.recover(now);
+        }
+        let au = &o.data[HDR..];
+        if o.flags & PARAMS != 0 {
+            self.enc.clear();
+            h264::zero_latency(au, &mut self.enc, self.level);
+            // In Stopping, held is the phone's switch-back cfg.
+            if self.state == State::Active && self.held.take().is_some() {
+                self.car.push([&CFG.to_be_bytes(), &self.enc[..]].concat());
+            }
+            return;
+        }
+        let late = self.fifo.iter().take_while(|f| f.0 < o.pts).count();
+        self.fifo.drain(..late);
+        self.acks += late as u32;
+        match self.fifo.front() {
+            Some(&(pts, ts)) if pts == o.pts => {
+                self.fifo.pop_front();
+                self.ts = ts;
+            }
+            // Dropping it would corrupt the HU decoder.
+            _ => self.swallow += 1,
+        }
+        // Only key frames can carry an SPS; others are sent in place.
+        let mut msg = if o.flags & KEY == 0 {
+            o.data
+        } else {
+            let mut m = Vec::with_capacity(o.data.len() + self.enc.len());
+            m.resize(HDR, 0);
+            if !has_sps(au) {
+                m.extend_from_slice(&self.enc);
+            }
+            h264::zero_latency(au, &mut m, self.level);
+            m
+        };
+        msg[..2].copy_from_slice(&DATA.to_be_bytes());
+        msg[2..HDR].copy_from_slice(&self.ts);
+        self.car.push(msg);
+    }
+
+    fn toggle(&mut self, now: Instant) {
+        self.due = true;
+        self.kick(now);
+    }
+
+    /// Sends a due keyframe request once the cooldown allows.
+    fn kick(&mut self, now: Instant) {
+        if !self.due || self.toggled.is_some_and(|t| now < t + COOLDOWN) {
+            return;
+        }
+        self.due = false;
+        if !projected(self.focus) {
+            warn!(
+                "overlay: HU video focus {:?}, no keyframe request",
+                self.focus
+            );
+            return;
+        }
+        self.toggled = Some(now);
+        for f in [VIDEO_FOCUS_NATIVE, self.focus] {
+            let mut n = VideoFocusNotification::new();
+            n.set_focus(f);
+            n.set_unsolicited(true);
+            self.phone.push(encode(FOCUS, &n));
+        }
+    }
+}
+
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        self.halt();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::{fragments, ENCRYPTED};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    const CH: u8 = 3;
+    const SESSION: i32 = 7;
+    /// 1920x1080 baseline SPS without VUI.
+    const SPS: &[u8] = &[
+        0x67, 0x42, 0xc0, 0x28, 0xd9, 0x00, 0x78, 0x02, 0x27, 0xe5, 0x40,
+    ];
+    const PPS: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
+    /// The overlay globals are process-wide.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    #[derive(Debug, PartialEq)]
+    enum Call {
+        Start(i32, Vec<u8>, (i32, i32), i32, i32, [i32; 4]),
+        Input(Vec<u8>, i64, bool),
+        Stop,
+    }
+
+    #[derive(Clone, Default)]
+    struct Fake {
+        calls: Rc<RefCell<Vec<Call>>>,
+        fail: Rc<Cell<bool>>,
+    }
+
+    impl Codec for Fake {
+        fn start(
+            &mut self,
+            gen: i32,
+            cfg: &[u8],
+            size: (i32, i32),
+            fps: i32,
+            bitrate: i32,
+            view: [i32; 4],
+        ) -> bool {
+            let c = Call::Start(gen, cfg.to_vec(), size, fps, bitrate, view);
+            self.calls.borrow_mut().push(c);
+            !self.fail.get()
+        }
+
+        fn input(&mut self, au: &[u8], pts_us: i64, key: bool) -> bool {
+            self.calls
+                .borrow_mut()
+                .push(Call::Input(au.to_vec(), pts_us, key));
+            !self.fail.get()
+        }
+
+        fn stop(&mut self) {
+            self.calls.borrow_mut().push(Call::Stop);
+        }
+    }
+
+    fn annexb(nals: &[&[u8]]) -> Vec<u8> {
+        nals.iter()
+            .flat_map(|n| [&[0, 0, 0, 1], *n].concat())
+            .collect()
+    }
+
+    fn params() -> Vec<u8> {
+        annexb(&[SPS, PPS])
+    }
+
+    fn idr() -> Vec<u8> {
+        annexb(&[&[0x65, 0x88, 0x84, 1]])
+    }
+
+    fn p(n: u8) -> Vec<u8> {
+        annexb(&[&[0x41, 0x9a, n]])
+    }
+
+    fn data(ts: u64, au: &[u8]) -> Vec<u8> {
+        [&DATA.to_be_bytes(), &ts.to_be_bytes()[..], au].concat()
+    }
+
+    fn cfg(au: &[u8]) -> Vec<u8> {
+        [&CFG.to_be_bytes(), au].concat()
+    }
+
+    fn focus(f: VideoFocusMode) -> Vec<u8> {
+        let mut n = VideoFocusNotification::new();
+        n.set_focus(f);
+        n.set_unsolicited(true);
+        encode(FOCUS, &n)
+    }
+
+    fn ack(n: u32) -> Vec<u8> {
+        let mut a = Ack::new();
+        a.set_session_id(1);
+        a.set_ack(n);
+        a.receive_timestamp_ns = (0..n.into()).collect();
+        encode(ACK, &a)
+    }
+
+    fn zl(au: &[u8], level: u8) -> Vec<u8> {
+        let mut v = Vec::new();
+        h264::zero_latency(au, &mut v, level);
+        v
+    }
+
+    /// What the decoder gets for phone params followed by `au`.
+    fn dec(au: &[u8]) -> Vec<u8> {
+        zl(&[&params(), au].concat(), u8::MAX)
+    }
+
+    /// A session with a fake codec, a phone and a HU.
+    struct T {
+        ov: Overlay,
+        calls: Rc<RefCell<Vec<Call>>>,
+        fail: Rc<Cell<bool>>,
+        now: Instant,
+        /// Messages that reached the car, and the phone (acks excluded).
+        car: Vec<Vec<u8>>,
+        phone: Vec<Vec<u8>>,
+        fwd: Vec<u8>,
+        /// Phone media messages sent, acks the phone got, car messages the HU acked.
+        sent: u32,
+        acked: u32,
+        hu: usize,
+        _serial: MutexGuard<'static, ()>,
+    }
+
+    impl T {
+        fn new(on: bool) -> Self {
+            let serial = lock(&SERIAL);
+            want(on);
+            let fake = Fake::default();
+            let mut t = T {
+                calls: fake.calls.clone(),
+                fail: fake.fail.clone(),
+                ov: Overlay::new(Some(Box::new(fake))),
+                now: Instant::now(),
+                car: Vec::new(),
+                phone: Vec::new(),
+                fwd: Vec::new(),
+                sent: 0,
+                acked: 0,
+                hu: 0,
+                _serial: serial,
+            };
+            let mut sdr = ServiceDiscoveryResponse::new();
+            let mut s = Service::new();
+            s.set_id(CH.into());
+            let sink = s.media_sink_service.mut_or_insert_default();
+            sink.set_display_type(DisplayType::DISPLAY_TYPE_MAIN);
+            let mut c = VideoConfiguration::new();
+            c.set_frame_rate(VideoFrameRateType::VIDEO_FPS_60);
+            c.set_width_margin(40);
+            c.set_height_margin(20);
+            sink.video_configs.push(c);
+            sdr.services.push(s);
+            assert!(t.ov.car(0, &mut encode(SDR, &sdr)));
+            let mut setup = Setup::new();
+            setup.set_type(MediaCodecType::MEDIA_CODEC_VIDEO_H264_BP);
+            t.send(&encode(SETUP, &setup));
+            t.start();
+            t.car.clear();
+            t
+        }
+
+        fn start(&mut self) {
+            let mut s = Start::new();
+            s.set_session_id(SESSION);
+            s.set_configuration_index(0);
+            self.send(&encode(START, &s));
+        }
+
+        /// Sends one phone message in frames.
+        fn send(&mut self, msg: &[u8]) {
+            self.sent += u32::from(matches!(msg[..2], [0, 0] | [0, 1]));
+            for (kind, r) in fragments(msg.len()) {
+                let part = &msg[r];
+                let h = Header {
+                    ch: CH,
+                    flags: ENCRYPTED | kind,
+                    total: if kind == FIRST { msg.len() as u32 } else { 0 },
+                    hlen: 0,
+                    len: part.len(),
+                };
+                if self.ov.phone(h, part).unwrap() {
+                    self.fwd.extend_from_slice(part);
+                    if kind & LAST != 0 {
+                        self.car.push(take(&mut self.fwd));
+                    }
+                }
+                self.flush();
+            }
+        }
+
+        fn flush(&mut self) {
+            let T {
+                ov,
+                car,
+                phone,
+                acked,
+                ..
+            } = self;
+            ov.flush(
+                |m| {
+                    car.push(m.to_vec());
+                    Ok(())
+                },
+                |m| {
+                    if m.starts_with(&ACK.to_be_bytes()) {
+                        let a = Ack::parse_from_bytes(&m[2..]).unwrap();
+                        assert_eq!(a.session_id(), SESSION);
+                        *acked += a.ack();
+                    } else {
+                        phone.push(m.to_vec());
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+
+        fn poll(&mut self, secs: u64) {
+            self.now += Duration::from_secs(secs);
+            self.ov.poll(self.now);
+            self.flush();
+        }
+
+        fn out(&mut self, gen: i32, au: &[u8], pts: i64, flags: i32) {
+            output(gen, [&[0; HDR], au].concat(), pts, flags);
+            self.poll(0);
+        }
+
+        fn focus(&mut self, f: VideoFocusMode) {
+            let mut n = VideoFocusNotification::new();
+            n.set_focus(f);
+            assert!(self.ov.car(CH, &mut encode(FOCUS, &n)));
+        }
+
+        fn calls(&self) -> Vec<Call> {
+            self.calls.take()
+        }
+
+        /// Pts of the inputs since the last `calls`.
+        fn inputs(&self) -> Vec<i64> {
+            let calls = self.calls();
+            calls
+                .iter()
+                .map(|c| match c {
+                    Call::Input(_, pts, _) => *pts,
+                    c => panic!("{c:?}"),
+                })
+                .collect()
+        }
+
+        /// The HU acks each media message it got, then the phone must have one ack per media message.
+        fn settle(&mut self, lost: u32) {
+            for m in &self.car[self.hu..] {
+                if matches!(m[..2], [0, 0] | [0, 1]) {
+                    let mut a = ack(1);
+                    if self.ov.car(CH, &mut a) {
+                        self.acked += Ack::parse_from_bytes(&a[2..]).unwrap().ack();
+                    }
+                }
+            }
+            self.hu = self.car.len();
+            assert_eq!(self.acked + lost, self.sent);
+        }
+
+        /// Pass -> toggle -> Starting -> held cfg + IDR -> Active; returns the gen and IDR pts.
+        fn active(&mut self) -> (i32, i64) {
+            self.send(&cfg(&params()));
+            self.poll(1);
+            self.send(&cfg(&params()));
+            self.send(&data(1, &idr()));
+            match &self.calls()[..] {
+                [Call::Start(gen, ..), Call::Input(au, pts, true)] => {
+                    assert_eq!(*au, dec(&idr()));
+                    (*gen, *pts)
+                }
+                c => panic!("{c:?}"),
+            }
+        }
+
+        fn toggles(&self) -> usize {
+            self.phone
+                .iter()
+                .filter(|m| **m == focus(VIDEO_FOCUS_NATIVE))
+                .count()
+        }
+    }
+
+    #[test]
+    fn pass_is_byte_identical() {
+        let mut t = T::new(false);
+        let msgs = [
+            cfg(&params()),
+            data(5, &[params(), idr(), vec![7; 40_000]].concat()),
+            data(6, &p(1)),
+        ];
+        msgs.iter().for_each(|m| t.send(m));
+        t.poll(5);
+        assert_eq!(t.car, msgs);
+        assert!(t.phone.is_empty() && t.calls().is_empty());
+        let other = Header {
+            ch: CH + 1,
+            flags: FIRST,
+            total: 9,
+            hlen: 0,
+            len: 3,
+        };
+        assert!(t.ov.phone(other, &[0, 1, 2]).unwrap());
+        t.settle(0);
+    }
+
+    #[test]
+    fn toggle_respects_focus() {
+        let mut t = T::new(true);
+        t.focus(VIDEO_FOCUS_NATIVE);
+        t.send(&cfg(&params()));
+        t.poll(1);
+        assert!(t.phone.is_empty());
+        t.focus(VIDEO_FOCUS_PROJECTED_NO_INPUT_FOCUS);
+        t.poll(1);
+        assert_eq!(
+            t.phone,
+            [
+                focus(VIDEO_FOCUS_NATIVE),
+                focus(VIDEO_FOCUS_PROJECTED_NO_INPUT_FOCUS)
+            ]
+        );
+    }
+
+    #[test]
+    fn switch_in_maps_outputs_one_to_one() {
+        let mut t = T::new(true);
+        // 2.5 MB in 5 s: 4 Mbit/s, x5/4.
+        t.send(&data(0, &[p(0), vec![1; 2_500_000]].concat()));
+        t.poll(5);
+        t.send(&cfg(&params()));
+        t.poll(1);
+        assert_eq!(t.toggles(), 1);
+        t.send(&data(1, &p(1)));
+        t.send(&cfg(&params()));
+        t.send(&data(2, &idr()));
+        let car = t.car.len();
+        let (gen, rate, i0) = match &t.calls()[..] {
+            [Call::Start(gen, c, size, fps, rate, view), Call::Input(au, pts, true)] => {
+                assert_eq!(
+                    (c, *size, *fps, *view),
+                    (
+                        &zl(&params(), u8::MAX),
+                        (1920, 1080),
+                        60,
+                        [20, 10, 1880, 1060]
+                    )
+                );
+                assert_eq!(*au, dec(&idr()));
+                (*gen, *rate, *pts)
+            }
+            c => panic!("{c:?}"),
+        };
+        assert!((4_990_000..=5_000_100).contains(&rate), "{rate}");
+        t.send(&data(3, &p(2)));
+        t.send(&data(4, &p(3)));
+        let [i1, i2] = t.inputs()[..] else { panic!() };
+        assert!(i0 < i1 && i1 < i2);
+        assert_eq!(t.car.len(), car);
+
+        // Encoder level 0x33 above the phone's 0x28.
+        let enc = annexb(&[&[&SPS[..3], &[0x33], &SPS[4..]].concat(), &[0x68, 1]]);
+        t.out(gen, &enc, 0, PARAMS);
+        assert_eq!(t.car[car][2 + 4 + 3], 0x28);
+        t.out(gen, &idr(), i0, KEY);
+        t.out(gen, &p(9), i1, 0);
+        t.out(gen, &p(8), i2, 0);
+        let enc = zl(&enc, 0x28);
+        assert_eq!(
+            t.car[car..],
+            [
+                cfg(&enc),
+                data(2, &[enc, idr()].concat()),
+                data(3, &p(9)),
+                data(4, &p(8)),
+            ]
+        );
+        t.settle(0);
+    }
+
+    #[test]
+    fn dropped_and_unmatched_outputs_keep_acks() {
+        let mut t = T::new(true);
+        let (gen, i0) = t.active();
+        t.out(gen, &params(), 0, PARAMS);
+        (2..5).for_each(|i| t.send(&data(i, &p(i as u8))));
+        let [_, _, i3] = t.inputs()[..] else { panic!() };
+        let car = t.car.len();
+        // The transcoder dropped the three AUs before i3.
+        t.out(gen, &p(9), i3, 0);
+        assert_eq!(t.car[car..], [data(4, &p(9))]);
+        assert_eq!(t.acked, 3);
+        // Unmatched: sent with the last timestamp; its HU ack is swallowed.
+        t.out(gen, &p(8), i0, 0);
+        assert_eq!(t.car[car + 1..], [data(4, &p(8))]);
+        t.settle(0);
+        // A multi-count ack loses only the swallowed part.
+        t.out(gen, &p(7), i0, 0);
+        let mut a = ack(3);
+        assert!(t.ov.car(CH, &mut a));
+        assert_eq!(a, ack(2));
+        let mut a = ack(1);
+        assert!(t.ov.car(CH, &mut a));
+        assert_eq!(a, ack(1));
+    }
+
+    #[test]
+    fn switch_out_sends_cfg_then_idr_then_passes() {
+        let mut t = T::new(true);
+        let (gen, _) = t.active();
+        want(false);
+        t.poll(1);
+        assert_eq!(t.toggles(), 2);
+        t.send(&data(2, &p(2)));
+        assert_eq!(t.inputs().len(), 1);
+        t.send(&cfg(&params()));
+        let car = t.car.len();
+        // The held switch-back cfg survives encoder params.
+        t.out(gen, &params(), 0, PARAMS);
+        t.send(&data(3, &idr()));
+        assert_eq!(t.calls(), [Call::Stop]);
+        t.send(&data(4, &p(4)));
+        assert_eq!(
+            t.car[car..],
+            [
+                cfg(&params()),
+                data(3, &[params(), idr()].concat()),
+                data(4, &p(4))
+            ]
+        );
+        assert!(t.calls().is_empty());
+        t.settle(0);
+    }
+
+    #[test]
+    fn want_flapping_between_stopping_and_active() {
+        let mut t = T::new(true);
+        t.active();
+        want(false);
+        t.poll(1);
+        t.send(&cfg(&params()));
+        want(true);
+        t.poll(0);
+        t.send(&data(2, &p(2)));
+        assert_eq!(t.calls(), [Call::Input(dec(&p(2)), t.ov.pts, false)]);
+        want(false);
+        t.poll(1);
+        assert_eq!(t.toggles(), 3);
+        let car = t.car.len();
+        let key = data(3, &[params(), idr()].concat());
+        t.send(&key);
+        assert_eq!(t.calls(), [Call::Stop]);
+        assert_eq!(t.car[car..], [key]);
+        t.settle(0);
+    }
+
+    #[test]
+    fn recover_after_failure_latches() {
+        let mut t = T::new(true);
+        let (gen, _) = t.active();
+        t.send(&data(2, &p(2)));
+        t.calls();
+        t.out(gen, &[], 0, FAILED);
+        assert_eq!(t.calls(), [Call::Stop]);
+        t.poll(1);
+        assert_eq!(t.toggles(), 2);
+        let car = t.car.len();
+        t.send(&data(3, &p(3)));
+        t.send(&cfg(&params()));
+        t.send(&data(4, &idr()));
+        assert_eq!(
+            t.car[car..],
+            [cfg(&params()), data(4, &[params(), idr()].concat())]
+        );
+        // Stale outputs are dropped.
+        t.out(gen, &p(9), 0, 0);
+        assert_eq!(t.car.len(), car + 2);
+        t.settle(0);
+        t.poll(5);
+        assert_eq!(t.toggles(), 2);
+        want(false);
+        t.poll(0);
+        want(true);
+        t.poll(0);
+        assert_eq!(t.toggles(), 3);
+        assert!(t.calls().is_empty());
+    }
+
+    #[test]
+    fn recover_after_stall_and_input_failure() {
+        let mut t = T::new(true);
+        let (gen, _) = t.active();
+        t.send(&data(2, &p(0)));
+        t.poll(0);
+        t.poll(1);
+        assert_eq!(t.calls().len(), 1);
+        t.poll(1);
+        assert_eq!(t.calls(), [Call::Stop]);
+        t.send(&data(99, &p(0)));
+        t.send(&data(100, &idr()));
+        assert!(t.calls().is_empty());
+        t.out(gen, &p(9), 0, 0);
+        t.settle(0);
+
+        want(false);
+        t.poll(1);
+        want(true);
+        t.poll(1);
+        t.send(&cfg(&params()));
+        t.send(&data(101, &idr()));
+        t.calls();
+        t.fail.set(true);
+        t.send(&data(102, &p(0)));
+        assert!(matches!(t.calls()[..], [Call::Input(..), Call::Stop]));
+        t.send(&data(103, &idr()));
+        t.settle(0);
+    }
+
+    #[test]
+    fn redraws_between_inputs_keep_acks() {
+        let mut t = T::new(true);
+        let (gen, i0) = t.active();
+        t.out(gen, &params(), 0, PARAMS);
+        t.send(&data(2, &p(2)));
+        t.send(&data(3, &p(3)));
+        let [i1, i2] = t.inputs()[..] else { panic!() };
+        assert!(i1 - i0 >= STEP && i2 - i1 >= STEP);
+        t.out(gen, &idr(), i0, KEY);
+        // Bitmap redraws on the last output take no AU still in flight.
+        t.out(gen, &p(8), i0 + 1, 0);
+        t.out(gen, &p(7), i0 + 2, 0);
+        t.out(gen, &p(9), i1, 0);
+        t.out(gen, &p(6), i2, 0);
+        assert_eq!(t.acked, 0);
+        assert_eq!(
+            t.car[t.car.len() - 4..],
+            [
+                data(1, &p(8)),
+                data(1, &p(7)),
+                data(2, &p(9)),
+                data(3, &p(6))
+            ]
+        );
+        t.settle(0);
+    }
+
+    #[test]
+    fn malformed_phone_messages() {
+        let mut t = T::new(true);
+        t.active();
+        let car = t.car.len();
+        // Short DATA is consumed, not forwarded.
+        t.send(&[0, 0, 1]);
+        assert_eq!((t.car.len(), t.acked), (car, 1));
+        let h = |flags| Header {
+            ch: CH,
+            flags,
+            total: 20,
+            hlen: 0,
+            len: HDR,
+        };
+        assert!(!t.ov.phone(h(FIRST), &data(5, &[])).unwrap());
+        let err = t.ov.phone(h(FIRST), &data(6, &[])).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("channel {CH}: new message before the previous one ended")
+        );
+    }
+
+    #[test]
+    fn stale_gen_is_dropped() {
+        let mut t = T::new(true);
+        let (gen, i0) = t.active();
+        let car = t.car.len();
+        t.out(gen + 1, &idr(), i0, KEY);
+        assert_eq!(t.car.len(), car);
+        t.out(gen, &idr(), i0, KEY);
+        assert_eq!(t.car.len(), car + 1);
+    }
+
+    #[test]
+    fn phone_stop_and_start() {
+        let mut t = T::new(true);
+        t.active();
+        t.send(&data(2, &p(2)));
+        t.send(&encode(STOP, &Stop::new()));
+        assert_eq!(t.calls()[1..], [Call::Stop]);
+        // The held cfg and the two AUs in flight die with the media session.
+        t.settle(3);
+        let toggles = t.toggles();
+        t.start();
+        t.send(&cfg(&params()));
+        t.send(&data(3, &idr()));
+        assert_eq!(t.toggles(), toggles);
+        assert!(matches!(t.calls()[..], [Call::Start(..), Call::Input(..)]));
+    }
+
+    #[test]
+    fn starting_gives_up() {
+        let mut t = T::new(true);
+        t.send(&cfg(&params()));
+        t.poll(1);
+        t.send(&cfg(&params()));
+        t.poll(4);
+        assert_eq!(t.toggles(), 2);
+        let car = t.car.len();
+        t.poll(4);
+        assert_eq!(t.car[car..], [cfg(&params())]);
+        t.poll(5);
+        assert_eq!(t.toggles(), 2);
+        t.settle(0);
+
+        want(false);
+        t.poll(0);
+        want(true);
+        t.poll(1);
+        t.send(&cfg(&params()));
+        t.fail.set(true);
+        let car = t.car.len();
+        t.send(&data(1, &idr()));
+        assert_eq!(t.car[car..], [cfg(&params()), data(1, &idr())]);
+        t.poll(5);
+        assert_eq!(t.toggles(), 3);
+        t.settle(0);
+    }
+}
