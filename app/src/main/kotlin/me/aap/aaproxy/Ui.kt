@@ -39,67 +39,86 @@ import kotlin.reflect.KMutableProperty0
 
 @Composable
 fun AppTheme(content: @Composable () -> Unit) {
-	val ctx = LocalContext.current
-	MaterialTheme(if (isSystemInDarkTheme()) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx), content = content)
+    val ctx = LocalContext.current
+    MaterialTheme(if (isSystemInDarkTheme()) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx), content = content)
 }
 
 @Composable
-fun Section(title: String, content: @Composable ColumnScope.() -> Unit) = Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-	Text(
-		title,
-		Modifier.padding(horizontal = 4.dp).semantics { heading() },
-		MaterialTheme.colorScheme.primary,
-		style = MaterialTheme.typography.titleMedium
-	)
-	OutlinedCard(Modifier.fillMaxWidth()) {
-		Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp), content = content)
-	}
+fun Section(
+    title: String,
+    content: @Composable ColumnScope.() -> Unit,
+) = Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Text(
+        title,
+        Modifier.padding(horizontal = 4.dp).semantics { heading() },
+        MaterialTheme.colorScheme.primary,
+        style = MaterialTheme.typography.titleMedium,
+    )
+    OutlinedCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp), content = content)
+    }
 }
 
 @Composable
-fun Step(n: Int, title: String, desc: String, done: Boolean, content: @Composable ColumnScope.() -> Unit) {
-	val state = stringResource(if (done) R.string.step_done else R.string.step_pending)
-	Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-		val c = MaterialTheme.colorScheme
-		Box(
-			Modifier.size(32.dp).background(if (done) c.primary else c.surfaceVariant, CircleShape),
-			contentAlignment = Alignment.Center
-		) {
-			if (done) Icon(painterResource(R.drawable.ic_check), null, Modifier.size(20.dp), c.onPrimary)
-			else Text("$n", color = c.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
-		}
-		Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-			Text(
-				title,
-				Modifier.semantics { heading(); stateDescription = state },
-				style = MaterialTheme.typography.titleSmall
-			)
-			Hint(desc)
-			content()
-		}
-	}
+fun Step(
+    n: Int,
+    title: String,
+    desc: String,
+    done: Boolean,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val state = stringResource(if (done) R.string.step_done else R.string.step_pending)
+    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        val c = MaterialTheme.colorScheme
+        Box(
+            Modifier.size(32.dp).background(if (done) c.primary else c.surfaceVariant, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (done) {
+                Icon(painterResource(R.drawable.ic_check), null, Modifier.size(20.dp), c.onPrimary)
+            } else {
+                Text("$n", color = c.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
+            }
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                title,
+                Modifier.semantics {
+                    heading()
+                    stateDescription = state
+                },
+                style = MaterialTheme.typography.titleSmall,
+            )
+            Hint(desc)
+            content()
+        }
+    }
 }
 
 @Composable
-fun Toggle(title: String, desc: String, pref: KMutableProperty0<Boolean>, onChange: () -> Unit = {}) {
-	var on by remember { mutableStateOf(pref.get()) }
-	Row(
-		Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(on, role = Role.Switch) {
-			on = it
-			pref.set(it)
-			onChange()
-		},
-		horizontalArrangement = Arrangement.spacedBy(16.dp),
-		verticalAlignment = Alignment.CenterVertically
-	) {
-		Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-			Text(title, style = MaterialTheme.typography.bodyLarge)
-			Hint(desc)
-		}
-		Switch(on, null)
-	}
+fun Toggle(
+    title: String,
+    desc: String,
+    pref: KMutableProperty0<Boolean>,
+    onChange: () -> Unit = {},
+) {
+    var on by remember { mutableStateOf(pref.get()) }
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(on, role = Role.Switch) {
+            on = it
+            pref.set(it)
+            onChange()
+        },
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Hint(desc)
+        }
+        Switch(on, null)
+    }
 }
 
 @Composable
-fun Hint(text: String) =
-	Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+fun Hint(text: String) = Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)

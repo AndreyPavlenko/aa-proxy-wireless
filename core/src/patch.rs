@@ -58,7 +58,9 @@ impl Patcher {
 
     /// `msg`: one complete decrypted car->phone message `[msg_id u16 BE][protobuf]`. Patches in place; Ok(true) if modified.
     pub fn car_to_phone(&mut self, channel: u8, msg: &mut Vec<u8>) -> crate::Result<bool> {
-        let Some(&id) = msg.first_chunk::<2>() else { return Ok(false) };
+        let Some(&id) = msg.first_chunk::<2>() else {
+            return Ok(false);
+        };
         if !self.wants(channel) {
             return Ok(false);
         }
@@ -107,7 +109,9 @@ fn patch_sdr(o: Opts, sensor: &mut Option<u8>, sdr: &mut ServiceDiscoveryRespons
             .services
             .iter_mut()
             .filter_map(|s| s.media_sink_service.as_mut())
-            .find(|m| m.display_type() == DisplayType::DISPLAY_TYPE_MAIN && !m.video_configs.is_empty())
+            .find(|m| {
+                m.display_type() == DisplayType::DISPLAY_TYPE_MAIN && !m.video_configs.is_empty()
+            })
         {
             for c in &mut sink.video_configs {
                 let prev = (c.density(), c.real_density());
@@ -119,9 +123,16 @@ fn patch_sdr(o: Opts, sensor: &mut Option<u8>, sdr: &mut ServiceDiscoveryRespons
         }
     }
 
-    if let Some(svc) = sdr.services.iter_mut().find(|s| !s.sensor_source_service.sensors.is_empty()) {
+    if let Some(svc) = sdr
+        .services
+        .iter_mut()
+        .find(|s| !s.sensor_source_service.sensors.is_empty())
+    {
         let id = u8::try_from(svc.id()).ok();
-        let src = svc.sensor_source_service.as_mut().expect("non-empty sensors");
+        let src = svc
+            .sensor_source_service
+            .as_mut()
+            .expect("non-empty sensors");
         let len = src.sensors.len();
         if o.no_tap_restriction {
             src.sensors.retain(|s| s.sensor_type() != SENSOR_SPEED);
@@ -134,7 +145,12 @@ fn patch_sdr(o: Opts, sensor: &mut Option<u8>, sdr: &mut ServiceDiscoveryRespons
             *sensor = id;
             info!("patch: sensor channel {id:?}");
             let len = src.sensors.len();
-            let motion = [SENSOR_ACCELEROMETER_DATA, SENSOR_GYROSCOPE_DATA, SENSOR_DEAD_RECKONING_DATA, SENSOR_SPEED];
+            let motion = [
+                SENSOR_ACCELEROMETER_DATA,
+                SENSOR_GYROSCOPE_DATA,
+                SENSOR_DEAD_RECKONING_DATA,
+                SENSOR_SPEED,
+            ];
             src.sensors.retain(|s| !motion.contains(&s.sensor_type()));
             if (src.sensors.len() != len) | put(&mut src.location_characterization, RAW_GPS_ONLY) {
                 info!("patch: video in motion: motion sensors stripped, location_characterization=RAW_GPS_ONLY");
@@ -257,7 +273,9 @@ mod tests {
         r.services = vec![video, sensors];
         r.set_make("Car".into());
         r.set_model("X".into());
-        r.headunit_info.mut_or_insert_default().set_make("Car".into());
+        r.headunit_info
+            .mut_or_insert_default()
+            .set_make("Car".into());
         frame(MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16, &r)
     }
 
@@ -299,7 +317,12 @@ mod tests {
     }
 
     fn sensor_types(r: &ServiceDiscoveryResponse) -> Vec<SensorType> {
-        r.services[1].sensor_source_service.sensors.iter().map(|s| s.sensor_type()).collect()
+        r.services[1]
+            .sensor_source_service
+            .sensors
+            .iter()
+            .map(|s| s.sensor_type())
+            .collect()
     }
 
     #[test]
@@ -309,7 +332,12 @@ mod tests {
         assert_eq!(Opts::from_flags(65_536, 0).dpi, 0);
         assert_eq!(
             Opts::from_flags(160, 7),
-            Opts { dpi: 160, no_tap_restriction: true, video_in_motion: true, developer_mode: true }
+            Opts {
+                dpi: 160,
+                no_tap_restriction: true,
+                video_in_motion: true,
+                developer_mode: true
+            }
         );
     }
 
@@ -328,7 +356,12 @@ mod tests {
     #[test]
     fn garbage_forwarded() {
         let mut p = Patcher::new(Opts::from_flags(160, 7));
-        for orig in [vec![], vec![0], vec![0, 6, 0xff, 0xff, 0xff], vec![0, 6, 0x0a, 0x05, 1]] {
+        for orig in [
+            vec![],
+            vec![0],
+            vec![0, 6, 0xff, 0xff, 0xff],
+            vec![0, 6, 0x0a, 0x05, 1],
+        ] {
             let mut v = orig.clone();
             assert!(!p.car_to_phone(0, &mut v).unwrap());
             assert_eq!(v, orig);
@@ -340,7 +373,10 @@ mod tests {
 
     #[test]
     fn dpi() {
-        let (p, r) = run(Opts { dpi: 200, ..Default::default() });
+        let (p, r) = run(Opts {
+            dpi: 200,
+            ..Default::default()
+        });
         assert!(!p.wants(SENSOR_CH));
         for c in &r.services[0].media_sink_service.video_configs {
             assert_eq!((c.density(), c.real_density()), (200, 200));
@@ -351,24 +387,42 @@ mod tests {
 
     #[test]
     fn tap_restriction() {
-        let (_, r) = run(Opts { no_tap_restriction: true, ..Default::default() });
+        let (_, r) = run(Opts {
+            no_tap_restriction: true,
+            ..Default::default()
+        });
         assert_eq!(sensor_types(&r), [SENSOR_GEAR, SENSOR_GYROSCOPE_DATA]);
-        assert_eq!(r.services[0].media_sink_service.video_configs[0].density(), 140);
+        assert_eq!(
+            r.services[0].media_sink_service.video_configs[0].density(),
+            140
+        );
     }
 
     #[test]
     fn developer_mode() {
-        let (_, r) = run(Opts { developer_mode: true, ..Default::default() });
+        let (_, r) = run(Opts {
+            developer_mode: true,
+            ..Default::default()
+        });
         assert_eq!((r.make(), r.model()), (DHU_MAKE, DHU_MODEL));
-        assert_eq!((r.head_unit_make(), r.head_unit_model()), (DHU_MAKE, DHU_MODEL));
+        assert_eq!(
+            (r.head_unit_make(), r.head_unit_model()),
+            (DHU_MAKE, DHU_MODEL)
+        );
         let i = &r.headunit_info;
-        assert_eq!((i.make(), i.model(), i.head_unit_make(), i.head_unit_model()), (DHU_MAKE, DHU_MODEL, DHU_MAKE, DHU_MODEL));
+        assert_eq!(
+            (i.make(), i.model(), i.head_unit_make(), i.head_unit_model()),
+            (DHU_MAKE, DHU_MODEL, DHU_MAKE, DHU_MODEL)
+        );
         assert_eq!(sensor_types(&r).len(), 3);
     }
 
     #[test]
     fn video_in_motion() {
-        let opts = Opts { video_in_motion: true, ..Default::default() };
+        let opts = Opts {
+            video_in_motion: true,
+            ..Default::default()
+        };
         let mut p = Patcher::new(opts);
         assert!(p.wants(0) && !p.wants(SENSOR_CH));
         let mut v = batch();
@@ -376,7 +430,12 @@ mod tests {
         let (mut p, r) = run(opts);
         assert!(p.wants(SENSOR_CH) && !p.wants(1));
         assert_eq!(sensor_types(&r), [SENSOR_GEAR]);
-        assert_eq!(r.services[1].sensor_source_service.location_characterization(), RAW_GPS_ONLY);
+        assert_eq!(
+            r.services[1]
+                .sensor_source_service
+                .location_characterization(),
+            RAW_GPS_ONLY
+        );
 
         let mut v = batch();
         assert!(p.car_to_phone(SENSOR_CH, &mut v).unwrap());
@@ -384,13 +443,29 @@ mod tests {
         assert_eq!(b.driving_status_data[0].status(), 0);
         assert_eq!(b.gear_data[0].gear(), Gear::GEAR_PARK);
         assert!(b.parking_brake_data[0].parking_brake());
-        assert!(b.speed_data.iter().all(|s| (s.speed_e3(), s.cruise_engaged()) == (0, false)));
+        assert!(b
+            .speed_data
+            .iter()
+            .all(|s| (s.speed_e3(), s.cruise_engaged()) == (0, false)));
         let l = &b.location_data[0];
         assert_eq!((l.latitude_e7(), l.speed_e3(), l.bearing_e6()), (1, 0, 0));
         let a = &b.accelerometer_data[0];
-        assert_eq!((a.acceleration_x_e3(), a.acceleration_y_e3(), a.acceleration_z_e3()), (0, 0, 9810));
+        assert_eq!(
+            (
+                a.acceleration_x_e3(),
+                a.acceleration_y_e3(),
+                a.acceleration_z_e3()
+            ),
+            (0, 0, 9810)
+        );
         assert_eq!(b.gyroscope_data[0].rotation_speed_z_e3(), 0);
-        assert_eq!((b.dead_reckoning_data[0].steering_angle_e1(), &b.dead_reckoning_data[0].wheel_speed_e3[..]), (0, &[0; 2][..]));
+        assert_eq!(
+            (
+                b.dead_reckoning_data[0].steering_angle_e1(),
+                &b.dead_reckoning_data[0].wheel_speed_e3[..]
+            ),
+            (0, &[0; 2][..])
+        );
         let c = &b.compass_data[0];
         assert_eq!((c.bearing_e6(), c.pitch_e6(), c.roll_e6()), (90, 0, 0));
         assert_eq!(b.rpm_data[0].rpm_e3(), 700_000);
@@ -405,7 +480,10 @@ mod tests {
     fn all() {
         let (p, r) = run(Opts::from_flags(240, 7));
         assert!(p.wants(SENSOR_CH));
-        assert_eq!(r.services[0].media_sink_service.video_configs[1].real_density(), 240);
+        assert_eq!(
+            r.services[0].media_sink_service.video_configs[1].real_density(),
+            240
+        );
         assert_eq!(sensor_types(&r), [SENSOR_GEAR]);
         assert_eq!(r.model(), DHU_MODEL);
     }

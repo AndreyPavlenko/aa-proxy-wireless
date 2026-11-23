@@ -48,7 +48,11 @@ fn init_log() {
     static LOGGER: Logcat = Logcat;
     INIT.call_once(|| {
         if log::set_logger(&LOGGER).is_ok() {
-            log::set_max_level(if cfg!(debug_assertions) { LevelFilter::Debug } else { LevelFilter::Info });
+            log::set_max_level(if cfg!(debug_assertions) {
+                LevelFilter::Debug
+            } else {
+                LevelFilter::Info
+            });
         }
     });
 }
@@ -67,21 +71,31 @@ pub extern "system" fn Java_me_aap_aaproxy_Native_run(
 ) -> jstring {
     init_log();
     // SAFETY: the caller transfers ownership of two open TCP socket fds.
-    let (phone, car) = unsafe { (TcpStream::from_raw_fd(phone_fd), TcpStream::from_raw_fd(car_fd)) };
+    let (phone, car) = unsafe {
+        (
+            TcpStream::from_raw_fd(phone_fd),
+            TcpStream::from_raw_fd(car_fd),
+        )
+    };
     let res = match env.get_string(&cert_dir).map(String::from) {
-        Ok(dir) => {
-            catch_unwind(AssertUnwindSafe(|| {
-                crate::run(phone, car, Path::new(&dir), Opts::from_flags(dpi, flags), diag != 0).map_err(|e| e.to_string())
-            }))
-            .unwrap_or_else(|p| {
-                let msg = p
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| p.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("unknown");
-                Err(format!("panic: {msg}"))
-            })
-        }
+        Ok(dir) => catch_unwind(AssertUnwindSafe(|| {
+            crate::run(
+                phone,
+                car,
+                Path::new(&dir),
+                Opts::from_flags(dpi, flags),
+                diag != 0,
+            )
+            .map_err(|e| e.to_string())
+        }))
+        .unwrap_or_else(|p| {
+            let msg = p
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| p.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown");
+            Err(format!("panic: {msg}"))
+        }),
         Err(e) => {
             // get_string failure leaves a Java exception pending, which would make new_string fail.
             let _ = env.exception_clear();
@@ -90,6 +104,8 @@ pub extern "system" fn Java_me_aap_aaproxy_Native_run(
     };
     match res {
         Ok(()) => std::ptr::null_mut(),
-        Err(e) => env.new_string(e).map_or(std::ptr::null_mut(), |s| s.into_raw()),
+        Err(e) => env
+            .new_string(e)
+            .map_or(std::ptr::null_mut(), |s| s.into_raw()),
     }
 }

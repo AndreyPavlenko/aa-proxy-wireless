@@ -64,10 +64,11 @@ fn name_str(b: &[u8]) -> String {
 
 pub fn hex(b: &[u8]) -> String {
     use std::fmt::Write;
-    b.iter().fold(String::with_capacity(2 * b.len()), |mut s, x| {
-        let _ = write!(s, "{x:02x}");
-        s
-    })
+    b.iter()
+        .fold(String::with_capacity(2 * b.len()), |mut s, x| {
+            let _ = write!(s, "{x:02x}");
+            s
+        })
 }
 
 /// Human-readable summary of a certificate: version, serial, issuer/subject names, validity.
@@ -139,14 +140,19 @@ pub fn auth_status(plain: &[u8]) -> Option<i32> {
     if be16(plain, 0)? != AUTH_COMPLETE {
         return None;
     }
-    AuthResponse::parse_from_bytes(plain.get(2..)?).ok().map(|a| a.status())
+    AuthResponse::parse_from_bytes(plain.get(2..)?)
+        .ok()
+        .map(|a| a.status())
 }
 
 /// Logs the type of a channel-0 control message that [auth_status] did not decode.
 pub fn log_control(side: &str, plain: &[u8]) {
     match be16(plain, 0) {
         Some(id) => info!("{side}: channel 0 control message type {id}"),
-        None => info!("{side}: channel 0 message too short ({} bytes)", plain.len()),
+        None => info!(
+            "{side}: channel 0 message too short ({} bytes)",
+            plain.len()
+        ),
     }
 }
 
@@ -161,8 +167,14 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/md_cert.pem");
         let der = CertificateDer::from_pem_file(path).unwrap();
         let s = cert_summary(&der);
-        assert!(s.starts_with("v3 serial=09a22165f4b0fb43cce95c533952026a0878a651"), "{s}");
-        assert!(s.contains("issuer=[md-test]") && s.contains("subject=[md-test]"), "{s}");
+        assert!(
+            s.starts_with("v3 serial=09a22165f4b0fb43cce95c533952026a0878a651"),
+            "{s}"
+        );
+        assert!(
+            s.contains("issuer=[md-test]") && s.contains("subject=[md-test]"),
+            "{s}"
+        );
         assert!(s.contains("notBefore=261119225048Z"), "{s}");
     }
 

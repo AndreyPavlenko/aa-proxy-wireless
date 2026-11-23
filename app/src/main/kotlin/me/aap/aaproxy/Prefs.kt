@@ -3,46 +3,60 @@ package me.aap.aaproxy
 import android.companion.AssociationInfo
 import android.companion.CompanionDeviceManager
 import android.content.Context
+import androidx.core.content.edit
 import java.io.File
 import kotlin.properties.ReadWriteProperty
 import kotlin.reflect.KProperty
-import androidx.core.content.edit
 
 /** Copies the certificates bundled in `assets/certs` into `filesDir/certs`; the core reads them from disk. */
-fun Context.installCerts(): File = File(filesDir, "certs").apply {
-	deleteRecursively()
-	mkdirs()
-	assets.list("certs")?.forEach { n ->
-		assets.open("certs/$n").use { i -> File(this, n).outputStream().use { i.copyTo(it) } }
-	}
-}
+fun Context.installCerts(): File =
+    File(filesDir, "certs").apply {
+        deleteRecursively()
+        mkdirs()
+        assets.list("certs")?.forEach { n ->
+            assets.open("certs/$n").use { i -> File(this, n).outputStream().use { i.copyTo(it) } }
+        }
+    }
 
-fun Context.carAssociation(mac: String): AssociationInfo? = getSystemService(CompanionDeviceManager::class.java)
-	.myAssociations.find { mac.equals(it.deviceMacAddress?.toString(), true) }
+fun Context.carAssociation(mac: String): AssociationInfo? =
+    getSystemService(CompanionDeviceManager::class.java)
+        .myAssociations
+        .find { mac.equals(it.deviceMacAddress?.toString(), true) }
 
-class Prefs(ctx: Context) {
-	private val sp = ctx.getSharedPreferences("aaproxy", Context.MODE_PRIVATE)
+class Prefs(
+    ctx: Context,
+) {
+    private val sp = ctx.getSharedPreferences("aaproxy", Context.MODE_PRIVATE)
 
-	var carAddress: String?
-		get() = sp.getString("carAddress", null)
-		set(v) = sp.edit { putString("carAddress", v) }
-	var dpi: Int
-		get() = sp.getInt("dpi", 0)
-		set(v) = sp.edit { putInt("dpi", v) }
-	var noTapRestriction by flag()
-	var videoInMotion by flag()
-	var developerMode by flag()
-	var diag by flag()
-	var autoUpdate by flag()
+    var carAddress: String?
+        get() = sp.getString("carAddress", null)
+        set(v) = sp.edit { putString("carAddress", v) }
+    var dpi: Int
+        get() = sp.getInt("dpi", 0)
+        set(v) = sp.edit { putInt("dpi", v) }
+    var noTapRestriction by flag()
+    var videoInMotion by flag()
+    var developerMode by flag()
+    var diag by flag()
+    var autoUpdate by flag()
 
-	val flags: Int
-		get() = (if (noTapRestriction) Native.FLAG_NO_TAP_RESTRICTION else 0) or
-			(if (videoInMotion) Native.FLAG_VIDEO_IN_MOTION else 0) or
-			(if (developerMode) Native.FLAG_DEVELOPER_MODE else 0)
+    val flags: Int
+        get() =
+            (if (noTapRestriction) Native.FLAG_NO_TAP_RESTRICTION else 0) or
+                (if (videoInMotion) Native.FLAG_VIDEO_IN_MOTION else 0) or
+                (if (developerMode) Native.FLAG_DEVELOPER_MODE else 0)
 
-	private fun flag() = object : ReadWriteProperty<Any?, Boolean> {
-		override fun getValue(thisRef: Any?, property: KProperty<*>) = sp.getBoolean(property.name, false)
-		override fun setValue(thisRef: Any?, property: KProperty<*>, value: Boolean) =
-			sp.edit { putBoolean(property.name, value) }
-	}
+    private fun flag() =
+        object : ReadWriteProperty<Any?, Boolean> {
+            override fun getValue(
+                thisRef: Any?,
+                property: KProperty<*>,
+            ) = sp.getBoolean(property.name, false)
+
+            override fun setValue(
+                thisRef: Any?,
+                property: KProperty<*>,
+                value: Boolean,
+            ) = sp.edit { putBoolean(property.name, value) }
+        }
 }

@@ -106,7 +106,8 @@ impl ClientCertVerifier for AnyCert {
 fn identity(provider: &CryptoProvider, dir: &Path, prefix: &str) -> Result<Arc<SingleCertAndKey>> {
     let cert = dir.join(format!("{prefix}_cert.pem"));
     let key = dir.join(format!("{prefix}_key.pem"));
-    let cert = CertificateDer::from_pem_file(&cert).map_err(|e| format!("{}: {e}", cert.display()))?;
+    let cert =
+        CertificateDer::from_pem_file(&cert).map_err(|e| format!("{}: {e}", cert.display()))?;
     let key = PrivateKeyDer::from_pem_file(&key).map_err(|e| format!("{}: {e}", key.display()))?;
     let key = provider.key_provider.load_private_key(key)?;
     Ok(Arc::new(CertifiedKey::new(vec![cert], key).into()))
@@ -142,7 +143,10 @@ pub fn client(dir: &Path) -> Result<Connection> {
         .with_custom_certificate_verifier(Arc::new(AnyCert(provider)))
         .with_client_cert_resolver(id);
     cfg.resumption = Resumption::disabled();
-    Ok(unlimited(ClientConnection::new(Arc::new(cfg), ServerName::try_from("android.auto")?)?))
+    Ok(unlimited(ClientConnection::new(
+        Arc::new(cfg),
+        ServerName::try_from("android.auto")?,
+    )?))
 }
 
 /// Feeds TLS records from `data`; appends any decrypted plaintext to `out`.

@@ -44,8 +44,18 @@ pub fn parse(buf: &[u8]) -> Option<Header> {
     let hlen = header_len(flags);
     let hdr = buf.get(..hlen)?;
     let len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
-    let total = if hlen == 8 { u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) } else { 0 };
-    (buf.len() >= hlen + len).then_some(Header { ch: hdr[0], flags, total, hlen, len })
+    let total = if hlen == 8 {
+        u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]])
+    } else {
+        0
+    };
+    (buf.len() >= hlen + len).then_some(Header {
+        ch: hdr[0],
+        flags,
+        total,
+        hlen,
+        len,
+    })
 }
 
 /// Appends a header with a placeholder length; returns its offset for `end`.
@@ -101,7 +111,16 @@ mod tests {
         let buf = frame(3, ENCRYPTED | FIRST | LAST, 99, &[1, 2, 3]);
         assert_eq!(buf, [3, 0x0b, 0, 3, 1, 2, 3]);
         let h = parse(&buf).unwrap();
-        assert_eq!(h, Header { ch: 3, flags: 0x0b, total: 0, hlen: 4, len: 3 });
+        assert_eq!(
+            h,
+            Header {
+                ch: 3,
+                flags: 0x0b,
+                total: 0,
+                hlen: 4,
+                len: 3
+            }
+        );
     }
 
     #[test]
@@ -109,7 +128,16 @@ mod tests {
         let buf = frame(1, FIRST, 0x0102_0304, &[9; 5]);
         assert_eq!(buf[..8], [1, FIRST, 0, 5, 1, 2, 3, 4]);
         let h = parse(&buf).unwrap();
-        assert_eq!(h, Header { ch: 1, flags: FIRST, total: 0x0102_0304, hlen: 8, len: 5 });
+        assert_eq!(
+            h,
+            Header {
+                ch: 1,
+                flags: FIRST,
+                total: 0x0102_0304,
+                hlen: 8,
+                len: 5
+            }
+        );
     }
 
     #[test]
@@ -132,7 +160,12 @@ mod tests {
         let f: Vec<_> = fragments(55_251).collect();
         assert_eq!(
             f,
-            [(FIRST, 0..16_120), (0, 16_120..32_244), (0, 32_244..48_368), (LAST, 48_368..55_251)]
+            [
+                (FIRST, 0..16_120),
+                (0, 16_120..32_244),
+                (0, 32_244..48_368),
+                (LAST, 48_368..55_251)
+            ]
         );
     }
 
@@ -140,6 +173,9 @@ mod tests {
     fn small_message_is_single_frame() {
         assert_eq!(fragments(10).collect::<Vec<_>>(), [(FIRST | LAST, 0..10)]);
         assert_eq!(fragments(0).collect::<Vec<_>>(), [(FIRST | LAST, 0..0)]);
-        assert_eq!(fragments(FIRST_CHUNK).collect::<Vec<_>>(), [(FIRST | LAST, 0..FIRST_CHUNK)]);
+        assert_eq!(
+            fragments(FIRST_CHUNK).collect::<Vec<_>>(),
+            [(FIRST | LAST, 0..FIRST_CHUNK)]
+        );
     }
 }

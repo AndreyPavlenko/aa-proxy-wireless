@@ -50,7 +50,12 @@ struct Side {
 }
 
 impl Side {
-    fn new(name: &'static str, sock: std::net::TcpStream, tls: Connection, stage: Stage) -> Result<Self> {
+    fn new(
+        name: &'static str,
+        sock: std::net::TcpStream,
+        tls: Connection,
+        stage: Stage,
+    ) -> Result<Self> {
         sock.set_nodelay(true)?;
         sock.set_nonblocking(true)?;
         Ok(Self {
@@ -132,7 +137,11 @@ impl Side {
             info!("{} disconnected", self.name);
             Ok(())
         } else if other.stage == Stage::Response {
-            Err(format!("{} disconnected: {} sent no version response", self.name, other.name).into())
+            Err(format!(
+                "{} disconnected: {} sent no version response",
+                self.name, other.name
+            )
+            .into())
         } else {
             Err(format!("{} disconnected during handshake", self.name).into())
         }
@@ -160,7 +169,11 @@ impl Rewriter {
         let first = h.flags & FIRST != 0;
         let mut e = match self.asm.entry(h.ch) {
             Entry::Occupied(_) if first => {
-                return Err(format!("channel {}: new message before the previous one ended", h.ch).into())
+                return Err(format!(
+                    "channel {}: new message before the previous one ended",
+                    h.ch
+                )
+                .into())
             }
             Entry::Occupied(e) => e,
             Entry::Vacant(e) if first && self.patcher.wants(h.ch) => {
@@ -224,7 +237,14 @@ fn open(tls: &mut Connection, flags: u8, payload: &[u8], out: &mut Vec<u8>) -> R
 }
 
 /// Appends one frame carrying `data`, encrypted if `flags` says so.
-fn put(tls: &mut Connection, out: &mut Vec<u8>, ch: u8, flags: u8, total: u32, data: &[u8]) -> Result<()> {
+fn put(
+    tls: &mut Connection,
+    out: &mut Vec<u8>,
+    ch: u8,
+    flags: u8,
+    total: u32,
+    data: &[u8],
+) -> Result<()> {
     let at = frame::begin(out, ch, flags, total);
     if flags & ENCRYPTED != 0 {
         tls::encrypt(tls, data, out)?;
@@ -246,19 +266,37 @@ fn ssl_out(tls: &mut Connection, out: &mut Vec<u8>) -> Result<()> {
 }
 
 /// Consumes buffered frames from `src` as far as the session stage allows; true if any was consumed.
-fn pump(src: &mut Side, dst: &mut Side, mut rw: Option<&mut Rewriter>, plain: &mut Vec<u8>, diag: bool) -> Result<bool> {
+fn pump(
+    src: &mut Side,
+    dst: &mut Side,
+    mut rw: Option<&mut Rewriter>,
+    plain: &mut Vec<u8>,
+    diag: bool,
+) -> Result<bool> {
     let mut pos = 0;
     while let Some(h) = frame::parse(&src.inb[pos..]) {
         let frame = &src.inb[pos..pos + h.hlen + h.len];
         let payload = &frame[h.hlen..];
         if diag && h.ch == 0 {
-            info!("{}: ch0 frame stage={:?} flags={:#04x} len={} head={}", src.name, src.stage, h.flags, h.len, diag::hex(&payload[..payload.len().min(8)]));
+            info!(
+                "{}: ch0 frame stage={:?} flags={:#04x} len={} head={}",
+                src.name,
+                src.stage,
+                h.flags,
+                h.len,
+                diag::hex(&payload[..payload.len().min(8)])
+            );
         }
         match src.stage {
             Stage::Wait => break,
             Stage::Request => {
                 if diag {
-                    info!("{}: VERSION_REQUEST {}.{}", src.name, be16(payload, 2), be16(payload, 4));
+                    info!(
+                        "{}: VERSION_REQUEST {}.{}",
+                        src.name,
+                        be16(payload, 2),
+                        be16(payload, 4)
+                    );
                 }
                 dst.out.extend_from_slice(frame);
                 src.stage = Stage::Wait;
@@ -322,13 +360,23 @@ fn be16(b: &[u8], i: usize) -> i32 {
     diag::be16(b, i).map_or(-1, i32::from)
 }
 
-pub async fn run(phone: std::net::TcpStream, car: std::net::TcpStream, certs: &Path, opts: Opts, diag: bool) -> Result<()> {
+pub async fn run(
+    phone: std::net::TcpStream,
+    car: std::net::TcpStream,
+    certs: &Path,
+    opts: Opts,
+    diag: bool,
+) -> Result<()> {
     if diag {
         diag::log_own_cert(certs);
     }
     let mut car = Side::new("car", car, tls::server(certs)?, Stage::Request)?;
     let mut phone = Side::new("phone", phone, tls::client(certs)?, Stage::Wait)?;
-    let mut rw = Rewriter { patcher: Patcher::new(opts), asm: HashMap::new(), diag };
+    let mut rw = Rewriter {
+        patcher: Patcher::new(opts),
+        asm: HashMap::new(),
+        diag,
+    };
     let mut plain = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
@@ -356,8 +404,10 @@ pub async fn run(phone: std::net::TcpStream, car: std::net::TcpStream, certs: &P
         let phone_eof = rd[1] && !phone.read()?;
         // Until neither side progresses: a stage change on one side can unblock the other.
         loop {
-            let c = pump(&mut car, &mut phone, Some(&mut rw), &mut plain, diag).map_err(|e| format!("car: {e}"))?;
-            let p = pump(&mut phone, &mut car, None, &mut plain, diag).map_err(|e| format!("phone: {e}"))?;
+            let c = pump(&mut car, &mut phone, Some(&mut rw), &mut plain, diag)
+                .map_err(|e| format!("car: {e}"))?;
+            let p = pump(&mut phone, &mut car, None, &mut plain, diag)
+                .map_err(|e| format!("phone: {e}"))?;
             if !(c || p) {
                 break;
             }
@@ -365,7 +415,11 @@ pub async fn run(phone: std::net::TcpStream, car: std::net::TcpStream, certs: &P
         car.flush()?;
         phone.flush()?;
         if car_eof || phone_eof {
-            let (closed, other) = if car_eof { (&car, &mut phone) } else { (&phone, &mut car) };
+            let (closed, other) = if car_eof {
+                (&car, &mut phone)
+            } else {
+                (&phone, &mut car)
+            };
             // Best effort: deliver what the closed side sent last (e.g. BYEBYE).
             if let Ok(Err(e)) = tokio::time::timeout(LINGER, other.drain()).await {
                 debug!("{}: final flush: {e}", other.name);
@@ -387,7 +441,9 @@ mod tests {
     const VERSION_RESP: &[u8] = &[0, 2, 0, 1, 0, 7, 0, 0];
     const AUTH: &[u8] = &[0, 4, 8, 0];
     // AUTH_COMPLETE (type 4) with AuthResponse{status: -3} — the real car's rejection payload.
-    const AUTH_FAIL: &[u8] = &[0, 4, 0x08, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+    const AUTH_FAIL: &[u8] = &[
+        0, 4, 0x08, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+    ];
 
     /// Blocking AA endpoint: the fake car is a TLS client, the fake phone a TLS server.
     struct Peer {
@@ -398,7 +454,11 @@ mod tests {
 
     impl Peer {
         fn new(sock: StdStream, tls: Connection) -> Self {
-            Self { sock, tls, inb: Vec::new() }
+            Self {
+                sock,
+                tls,
+                inb: Vec::new(),
+            }
         }
 
         fn send(&mut self, ch: u8, flags: u8, total: u32, data: &[u8]) {
@@ -412,7 +472,13 @@ mod tests {
             loop {
                 if let Some(h) = frame::parse(&self.inb) {
                     let mut plain = Vec::new();
-                    open(&mut self.tls, h.flags, &self.inb[h.hlen..h.hlen + h.len], &mut plain).unwrap();
+                    open(
+                        &mut self.tls,
+                        h.flags,
+                        &self.inb[h.hlen..h.hlen + h.len],
+                        &mut plain,
+                    )
+                    .unwrap();
                     self.inb.drain(..h.hlen + h.len);
                     return (h, plain);
                 }
@@ -432,7 +498,12 @@ mod tests {
                     return;
                 }
                 let (_, p) = self.recv();
-                tls::read(&mut self.tls, p.strip_prefix(&SSL).unwrap(), &mut Vec::new()).unwrap();
+                tls::read(
+                    &mut self.tls,
+                    p.strip_prefix(&SSL).unwrap(),
+                    &mut Vec::new(),
+                )
+                .unwrap();
             }
         }
     }
@@ -488,7 +559,10 @@ mod tests {
             c.send(5, ENCRYPTED | kind, msg.len() as u32, &msg[range]);
         }
         let (h, pong) = c.recv();
-        assert_eq!((h.ch, h.flags, pong.as_slice()), (3, ENCRYPTED | FIRST | LAST, &b"\x00\x0bpong"[..]));
+        assert_eq!(
+            (h.ch, h.flags, pong.as_slice()),
+            (3, ENCRYPTED | FIRST | LAST, &b"\x00\x0bpong"[..])
+        );
         phone.join().unwrap();
         drop(c);
         proxy.join().unwrap().unwrap();
@@ -498,7 +572,10 @@ mod tests {
     #[test]
     fn car_auth_failure_is_reported() {
         auth_failure(Opts::default());
-        auth_failure(Opts { dpi: 160, ..Opts::default() });
+        auth_failure(Opts {
+            dpi: 160,
+            ..Opts::default()
+        });
     }
 
     fn auth_failure(opts: Opts) {
@@ -520,17 +597,33 @@ mod tests {
         c.handshake();
         c.send(0, ENCRYPTED | FIRST | LAST, 0, AUTH_FAIL);
         let err = proxy.join().unwrap().unwrap_err().to_string();
-        assert!(err.contains("car rejected auth (AuthResponse.status=-3)"), "{err}");
+        assert!(
+            err.contains("car rejected auth (AuthResponse.status=-3)"),
+            "{err}"
+        );
         phone.join().unwrap();
         drop(c);
     }
 
     /// Feeds unencrypted channel-0 frames (patched when dpi is set) to a Rewriter.
     fn reassemble(frames: &[(u8, u32, usize)]) -> Result<bool> {
-        let mut rw = Rewriter { patcher: Patcher::new(Opts { dpi: 160, ..Opts::default() }), asm: HashMap::new(), diag: false };
+        let mut rw = Rewriter {
+            patcher: Patcher::new(Opts {
+                dpi: 160,
+                ..Opts::default()
+            }),
+            asm: HashMap::new(),
+            diag: false,
+        };
         let (mut src, mut dst) = (tls::server(&certs())?, tls::client(&certs())?);
         frames.iter().try_fold(false, |_, &(flags, total, len)| {
-            let h = Header { ch: 0, flags, total, hlen: 0, len };
+            let h = Header {
+                ch: 0,
+                flags,
+                total,
+                hlen: 0,
+                len,
+            };
             rw.frame(h, &vec![0; len], &mut src, &mut dst, &mut Vec::new())
         })
     }
@@ -541,13 +634,19 @@ mod tests {
         let err = reassemble(&[(FIRST, 10, 8), (0, 0, 8)]).unwrap_err();
         assert_eq!(err.to_string(), "channel 0: message exceeds 10 bytes");
         let err = reassemble(&[(FIRST, 0, 8), (0, 0, MAX_MSG)]).unwrap_err();
-        assert_eq!(err.to_string(), format!("channel 0: message exceeds {MAX_MSG} bytes"));
+        assert_eq!(
+            err.to_string(),
+            format!("channel 0: message exceeds {MAX_MSG} bytes")
+        );
     }
 
     #[test]
     fn first_before_last_fails() {
         let err = reassemble(&[(FIRST, 20, 8), (FIRST, 20, 8)]).unwrap_err();
-        assert_eq!(err.to_string(), "channel 0: new message before the previous one ended");
+        assert_eq!(
+            err.to_string(),
+            "channel 0: new message before the previous one ended"
+        );
     }
 
     #[test]
@@ -565,6 +664,9 @@ mod tests {
         let (_phone_peer, phone) = pair();
         Peer::new(car_peer, tls::client(&certs()).unwrap()).send(0, FIRST | LAST, 0, VERSION_REQ);
         let err = crate::run(phone, car, &certs(), Opts::default(), false).unwrap_err();
-        assert_eq!(err.to_string(), "car disconnected: phone sent no version response");
+        assert_eq!(
+            err.to_string(),
+            "car disconnected: phone sent no version response"
+        );
     }
 }
