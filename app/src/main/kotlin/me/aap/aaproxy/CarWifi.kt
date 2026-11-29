@@ -1,12 +1,15 @@
 package me.aap.aaproxy
 
 import android.content.Context
+import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.MacAddress
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
+import android.provider.Settings
 import android.os.SystemClock
 import android.system.ErrnoException
 import android.system.OsConstants
@@ -20,7 +23,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class CarWifi(
-    ctx: Context,
+    private val ctx: Context,
 ) : Closeable {
     private val cm = ctx.getSystemService(ConnectivityManager::class.java)
     private val lock = Any()
@@ -77,6 +80,11 @@ class CarWifi(
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .setNetworkSpecifier(spec)
                 .build()
+        // Apps can't toggle Wi-Fi since Q; ask the user. The request below waits until Wi-Fi is on.
+        if (!ctx.getSystemService(WifiManager::class.java).isWifiEnabled) {
+            Diag.log { "Wi-Fi off, opening Wi-Fi panel" }
+            ctx.startActivity(Intent(Settings.Panel.ACTION_WIFI).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
         synchronized(lock) {
             if (closed.count == 0L) throw IOException("car Wi-Fi closed")
             cm.requestNetwork(request, callback, timeoutMs)

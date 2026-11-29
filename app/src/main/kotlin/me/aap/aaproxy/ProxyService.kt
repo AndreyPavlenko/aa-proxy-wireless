@@ -187,7 +187,8 @@ class ProxyService : Service() {
         val certs = installCerts()
         val device = getSystemService(BluetoothManager::class.java).adapter.getRemoteDevice(mac)
 
-        for (attempt in 1..ATTEMPTS) {
+        var attempt = 1
+        while (true) {
             val (phone, car) =
                 try {
                     connect(device)
@@ -196,33 +197,36 @@ class ProxyService : Service() {
                     if (stopped) return
                     Log.w(TAG, "Attempt $attempt failed", e)
                     status("Error: ${e.message}")
-                    if (attempt == ATTEMPTS || stop.await(5, TimeUnit.SECONDS)) return
+                    if (attempt++ == ATTEMPTS || stop.await(5, TimeUnit.SECONDS)) return
                     continue
                 }
-            try {
-                status("Running")
-                handler.removeCallbacks(stopSoon)
-                Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
-                val phoneFd = ParcelFileDescriptor.fromSocket(phone).detachFd()
-                val carFd =
-                    try {
-                        ParcelFileDescriptor.fromSocket(car).detachFd()
-                    } catch (e: Throwable) {
-                        ParcelFileDescriptor.adoptFd(phoneFd).close()
-                        throw e
-                    }
-                val err = Native.run(phoneFd, carFd, certs.path, prefs.dpi, prefs.flags, if (Diag.on) 1 else 0)
-                // A used-up server accepts but never answers
-                val stale =
-                    err != null && (
-                        err.startsWith("phone: no data") || err == "phone disconnected during handshake" ||
-                            err.endsWith("phone sent no version response")
-                    )
-                status(err?.let { "Error: $it" + if (stale) " (restart the head unit server)" else "" } ?: "Stopped")
-            } finally {
-                closeAll()
-            }
-            return
+            val err =
+                try {
+                    status("Running")
+                    handler.removeCallbacks(stopSoon)
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+                    val phoneFd = ParcelFileDescriptor.fromSocket(phone).detachFd()
+                    val carFd =
+                        try {
+                            ParcelFileDescriptor.fromSocket(car).detachFd()
+                        } catch (e: Throwable) {
+                            ParcelFileDescriptor.adoptFd(phoneFd).close()
+                            throw e
+                        }
+                    Native.run(phoneFd, carFd, certs.path, prefs.dpi, prefs.flags, if (Diag.on) 1 else 0)
+                } finally {
+                    closeAll()
+                }
+            // A used-up server accepts but never answers
+            val stale =
+                err != null && (
+                    err.startsWith("phone: no data") || err == "phone disconnected during handshake" ||
+                        err.endsWith("phone sent no version response")
+                )
+            status(err?.let { "Error: $it" + if (stale) " (restart the head unit server)" else "" } ?: "Stopped")
+            // The car resets a broken session but may keep its Bluetooth link, so no presence event would restart it
+            if (err == null || stale || linkUp == 0L || stop.await(1, TimeUnit.SECONDS)) return
+            attempt = 1
         }
     }
 
