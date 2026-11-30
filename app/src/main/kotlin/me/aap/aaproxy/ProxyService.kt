@@ -65,6 +65,9 @@ class ProxyService : Service() {
 
     private var own: Thread? = null
 
+    // Session thread only: the bootstrap kept open across a car-requested restart
+    private var boot: CarBootstrap? = null
+
     // elapsedRealtime when the car's link last came up; 0 while it is absent
     @Volatile private var linkUp = 0L
     private val stop = CountDownLatch(1)
@@ -154,7 +157,8 @@ class ProxyService : Service() {
         throw IOException("Stopped")
     }
 
-    private fun closeAll() = synchronized(open) { open.toList().also { open.clear() } }.forEach(::release)
+    private fun closeAll(keep: Closeable? = null) =
+        synchronized(open) { open.filter { it !== keep }.also { open.retainAll { it === keep } } }.forEach(::release)
 
     // Native holds dups of the socket fds; only shutdown unblocks it
     private fun release(c: Closeable) {
@@ -193,6 +197,7 @@ class ProxyService : Service() {
                 try {
                     connect(device)
                 } catch (e: IOException) {
+                    boot = null
                     closeAll()
                     if (stopped) return
                     Log.w(TAG, "Attempt $attempt failed", e)
@@ -215,7 +220,8 @@ class ProxyService : Service() {
                         }
                     Native.run(phoneFd, carFd, certs.path, prefs.dpi, prefs.flags, if (Diag.on) 1 else 0)
                 } finally {
-                    closeAll()
+                    boot = boot?.takeIf { it.restartRequested }
+                    closeAll(boot)
                 }
             // A used-up server accepts but never answers
             val stale =
@@ -224,8 +230,9 @@ class ProxyService : Service() {
                         err.endsWith("phone sent no version response")
                 )
             status(err?.let { "Error: $it" + if (stale) " (restart the head unit server)" else "" } ?: "Stopped")
-            // The car resets a broken session but may keep its Bluetooth link, so no presence event would restart it
-            if (err == null || stale || linkUp == 0L || stop.await(1, TimeUnit.SECONDS)) return
+            // The car ends sessions (reset, ByeBye) but may keep its Bluetooth link, so no presence event would restart it.
+            // On power-off the link drops within 1 s.
+            if (stale || stop.await(1, TimeUnit.SECONDS) || linkUp == 0L) return
             attempt = 1
         }
     }
@@ -233,15 +240,17 @@ class ProxyService : Service() {
     // Car first: it refused RFCOMM when bootstrap ran after the AA session started; the AA server tolerates idle
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
     private fun connect(device: BluetoothDevice): Pair<Socket, Socket> {
-        val bootstrap = track(CarBootstrap(device) { linkUp != 0L && SystemClock.elapsedRealtime() - linkUp >= SETTLE_MS })
-        status("Connecting to car")
+        val resume = boot != null
+        val bootstrap = boot ?: track(CarBootstrap(device) { linkUp != 0L && SystemClock.elapsedRealtime() - linkUp >= SETTLE_MS })
+        boot = bootstrap
+        status(if (resume) "Car requested a new session" else "Connecting to car")
         Diag.log {
             getSystemService(BluetoothManager::class.java).adapter.run {
                 "Car bond=${device.bondState} hfp=${getProfileConnectionState(BluetoothProfile.HEADSET)} " +
                     "a2dp=${getProfileConnectionState(BluetoothProfile.A2DP)}"
             }
         }
-        val ep = bootstrap.start()
+        val ep = if (resume) bootstrap.endpoint() else bootstrap.start()
         val wifi = track(CarWifi(this))
         status("Joining ${ep.wifi.ssid}")
         val net = wifi.connect(ep.wifi)

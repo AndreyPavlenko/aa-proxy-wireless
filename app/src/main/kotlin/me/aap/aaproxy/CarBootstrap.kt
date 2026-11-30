@@ -61,6 +61,15 @@ class CarBootstrap(
         val input = DataInputStream(s.inputStream)
         out = s.outputStream
         thread(isDaemon = true, name = "CarBootstrapReader") { read(input) }
+        return endpoint()
+    }
+
+    // The car re-sent WifiStartRequest after start(): it wants a new session on this link
+    val restartRequested get() = queue.peek()?.id == START_REQ
+
+    /** Handshake on the open link; after a restart request it answers the queued WifiStartRequest at once. */
+    fun endpoint(): CarEndpoint {
+        done = false
         try {
             return bootstrap()
         } finally {
@@ -127,7 +136,8 @@ class CarBootstrap(
 
                     id == PING_RSP -> {}
 
-                    done -> {
+                    // Unanswered, the car re-sends it only after 25 s
+                    done && id != START_REQ -> {
                         Diag.log { "Dropping car frame $id" }
                     }
 
