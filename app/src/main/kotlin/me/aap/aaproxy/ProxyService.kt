@@ -68,6 +68,9 @@ class ProxyService : Service() {
     // Session thread only: the bootstrap kept open across a car-requested restart
     private var boot: CarBootstrap? = null
 
+    // Session thread only: the car Wi-Fi kept joined along with boot
+    private var wifi: CarWifi? = null
+
     // elapsedRealtime when the car's link last came up; 0 while it is absent
     @Volatile private var linkUp = 0L
     private val stop = CountDownLatch(1)
@@ -157,8 +160,10 @@ class ProxyService : Service() {
         throw IOException("Stopped")
     }
 
-    private fun closeAll(keep: Closeable? = null) =
-        synchronized(open) { open.filter { it !== keep }.also { open.retainAll { it === keep } } }.forEach(::release)
+    private fun closeAll(vararg keep: Closeable?) =
+        synchronized(open) {
+            open.filter { c -> keep.none { it === c } }.also(open::removeAll)
+        }.forEach(::release)
 
     // Native holds dups of the socket fds; only shutdown unblocks it
     private fun release(c: Closeable) {
@@ -198,6 +203,7 @@ class ProxyService : Service() {
                     connect(device)
                 } catch (e: IOException) {
                     boot = null
+                    wifi = null
                     closeAll()
                     if (stopped) return
                     Log.w(TAG, "Attempt $attempt failed", e)
@@ -220,8 +226,7 @@ class ProxyService : Service() {
                         }
                     Native.run(phoneFd, carFd, certs.path, prefs.dpi, prefs.flags, if (Diag.on) 1 else 0)
                 } finally {
-                    boot = boot?.takeIf { it.restartRequested }
-                    closeAll(boot)
+                    closeAll(boot, wifi)
                 }
             // A used-up server accepts but never answers
             val stale =
@@ -231,8 +236,13 @@ class ProxyService : Service() {
                 )
             status(err?.let { "Error: $it" + if (stale) " (restart the head unit server)" else "" } ?: "Stopped")
             // The car ends sessions (reset, ByeBye) but may keep its Bluetooth link, so no presence event would restart it.
-            // On power-off the link drops within 1 s.
-            if (stale || stop.await(1, TimeUnit.SECONDS) || linkUp == 0L) return
+            // On power-off the link drops within 1 s. Gearhead needs ~0.75 s to tear down: connecting to port 5277
+            // earlier consumes the server's single session.
+            if (stale || stop.await(2, TimeUnit.SECONDS) || linkUp == 0L) return
+            // After the wait: WifiStartRequest may arrive shortly after the reset
+            boot = boot?.takeIf { it.restartRequested }
+            if (boot == null) wifi = null
+            closeAll(boot, wifi)
             attempt = 1
         }
     }
@@ -251,12 +261,31 @@ class ProxyService : Service() {
             }
         }
         val ep = if (resume) bootstrap.endpoint() else bootstrap.start()
-        val wifi = track(CarWifi(this))
-        status("Joining ${ep.wifi.ssid}")
-        val net = wifi.connect(ep.wifi)
-        bootstrap.sendConnectStatus()
-        status("Connecting to head unit")
-        val car = track(wifi.connectTcp(net, ep.ip, ep.port))
+        val old = wifi
+        val joined = old?.joined(ep.wifi)
+        var car: Socket? = null
+        if (joined != null) {
+            Diag.log { "Reusing car Wi-Fi $joined" }
+            bootstrap.sendConnectStatus()
+            status("Connecting to head unit")
+            try {
+                car = old.connectTcp(joined, ep.ip, ep.port, 3_000)
+            } catch (e: IOException) {
+                Log.w(TAG, "Car Wi-Fi reuse failed", e)
+            }
+        }
+        if (car == null) {
+            if (old != null) Diag.log { "Rejoining car Wi-Fi" }
+            closeAll(bootstrap)
+            val new = track(CarWifi(this))
+            wifi = new
+            status("Joining ${ep.wifi.ssid}")
+            val net = new.connect(ep.wifi)
+            if (joined == null) bootstrap.sendConnectStatus()
+            status("Connecting to head unit")
+            car = new.connectTcp(net, ep.ip, ep.port)
+        }
+        track(car)
         status("Waiting for Android Auto head unit server")
         // Last step and exactly once: each accepted connection consumes the server's single session
         while (true) {

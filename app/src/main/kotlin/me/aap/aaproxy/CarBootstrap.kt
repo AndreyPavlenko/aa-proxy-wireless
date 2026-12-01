@@ -22,7 +22,8 @@ import kotlin.concurrent.thread
 
 internal const val TAG = "AaProxy"
 
-class CarWifiInfo(
+// Holds the Wi-Fi key: never log an instance
+data class CarWifiInfo(
     val ssid: String,
     val key: String,
     val bssid: String,

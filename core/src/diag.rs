@@ -133,6 +133,49 @@ pub fn log_tls(side: &str, tls: &Connection) {
     }
 }
 
+// --- TCP state -----------------------------------------------------------------------------------
+
+/// Kernel TCP state of `sock`, if available; rto and rtt in us, last_* in ms.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub fn tcp_info(sock: &impl std::os::fd::AsRawFd) -> Option<String> {
+    // libc has no tcp_info for Android; the offsets below are stable kernel ABI.
+    let mut buf = [0u32; 64];
+    let mut len = size_of_val(&buf) as libc::socklen_t;
+    // SAFETY: `sock` keeps the fd open; `buf` is writable for `len` bytes, the kernel writes at most that many.
+    let rc = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 || len < 72 {
+        return None;
+    }
+    let u8_at = |i: usize| buf[i / 4].to_ne_bytes()[i % 4];
+    let u32_at = |i: usize| buf[i / 4];
+    Some(format!(
+        "retransmits={} backoff={} rto={} unacked={} lost={} retrans={} last_data_sent={} last_data_recv={} last_ack_recv={} rtt={}",
+        u8_at(2),
+        u8_at(4),
+        u32_at(8),
+        u32_at(24),
+        u32_at(32),
+        u32_at(36),
+        u32_at(44),
+        u32_at(52),
+        u32_at(56),
+        u32_at(68),
+    ))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
+pub fn tcp_info<T>(_: &T) -> Option<String> {
+    None
+}
+
 // --- channel-0 control-message decode ------------------------------------------------------------
 
 /// Returns the `AuthResponse.status` iff `plain` is a decodable channel-0 AUTH_COMPLETE message.
@@ -176,6 +219,16 @@ mod tests {
             "{s}"
         );
         assert!(s.contains("notBefore=261119225048Z"), "{s}");
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[test]
+    fn reads_tcp_info() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let _s = l.accept().unwrap();
+        let info = tcp_info(&c).unwrap();
+        assert!(info.contains("rto="), "{info}");
     }
 
     #[test]

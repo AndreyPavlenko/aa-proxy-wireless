@@ -6,7 +6,7 @@ use crate::overlay::{Codec, Overlay};
 use crate::patch::{Opts, Patcher};
 use crate::protos::ControlMessageType::MESSAGE_ENCAPSULATED_SSL;
 use crate::{diag, tls, Result};
-use log::{debug, info};
+use log::{debug, info, warn};
 use rustls::Connection;
 use std::collections::hash_map::{Entry, HashMap};
 use std::io::ErrorKind::WouldBlock;
@@ -23,6 +23,8 @@ const MAX_MSG: usize = 1 << 20;
 const LINGER: Duration = Duration::from_secs(1);
 /// Read timeout per side, as in aa-proxy-rs.
 const TIMEOUT: Duration = Duration::from_secs(15);
+/// A side silent for longer is reported with its TCP state.
+const STALL: Duration = Duration::from_secs(2);
 const SSL: [u8; 2] = (MESSAGE_ENCAPSULATED_SSL as u16).to_be_bytes();
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -447,10 +449,21 @@ pub async fn run(
             let now = Instant::now();
             let armed = [rd[0] && car.awaited(&phone), rd[1] && phone.awaited(&car)];
             for (side, armed) in [(&mut car, armed[0]), (&mut phone, armed[1])] {
+                let silent = now - side.rx_at;
                 if !armed {
                     side.rx_at = now;
-                } else if now - side.rx_at > TIMEOUT {
+                } else if silent > TIMEOUT {
                     return Err(format!("{}: no data for {}s", side.name, TIMEOUT.as_secs()).into());
+                } else if silent > STALL {
+                    warn!(
+                        "{}: silent for {} ms, pending={} {}",
+                        side.name,
+                        silent.as_millis(),
+                        side.pending(),
+                        diag::tcp_info(&side.sock)
+                            .as_deref()
+                            .unwrap_or("no TCP info")
+                    );
                 }
             }
         }

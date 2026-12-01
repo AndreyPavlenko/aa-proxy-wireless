@@ -31,6 +31,7 @@ class CarWifi(
     private val closed = CountDownLatch(1)
 
     @Volatile private var network: Network? = null
+    private var info: CarWifiInfo? = null
 
     private val callback =
         object : ConnectivityManager.NetworkCallback() {
@@ -43,6 +44,7 @@ class CarWifi(
             override fun onUnavailable() = ready.countDown()
 
             override fun onLost(n: Network) {
+                if (n == network) network = null
                 Log.w(TAG, "Car Wi-Fi lost")
             }
         }
@@ -51,6 +53,7 @@ class CarWifi(
         info: CarWifiInfo,
         timeoutMs: Int = 60_000,
     ): Network {
+        this.info = info
         Diag.log { "Car Wi-Fi bssid=**:**:**:**:${info.bssid.takeLast(5)} security=${info.securityMode} key=${info.key.length} chars" }
         val spec =
             WifiNetworkSpecifier
@@ -94,6 +97,9 @@ class CarWifi(
         return network ?: throw IOException("car Wi-Fi unavailable")
     }
 
+    /** The live network if joined with [info]; call on the connect() thread. */
+    fun joined(info: CarWifiInfo): Network? = network?.takeIf { this.info == info }
+
     fun connectTcp(
         network: Network,
         ip: String,
@@ -112,7 +118,7 @@ class CarWifi(
                 }
             try {
                 s.tcpNoDelay = true
-                s.connect(InetSocketAddress(ip, port), 5000)
+                s.connect(InetSocketAddress(ip, port), minOf(5000, timeoutMs).toInt())
                 return s
             } catch (e: IOException) {
                 s.close()
