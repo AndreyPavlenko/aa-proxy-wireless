@@ -1,0 +1,28 @@
+repos:
+  - repo: local
+    hooks:
+      - id: ktlint
+        name: ktlint
+        entry: ktlint --format
+        language: system
+        types: [kotlin]
+        files: '^app/src/'
+
+      - id: rustfmt
+        name: rustfmt
+        entry: rustfmt --edition 2021
+        language: system
+        types: [rust]
+        files: '^core/(src/|build\.rs$)'
+
+      - id: xmllint
+        name: xmllint
+        entry: xmllint --noout
+        language: system
+        types: [xml]
+
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-toml
+      - id: check-json

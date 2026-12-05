@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+	<string name="app_name">AA Proxy Wireless</string>
+	<string name="intro">The app connects to the wireless car head unit and relays the Android Auto session between the phone and the car, so it can adjust options such as the screen density.</string>
+
+	<string name="status_running">Proxy is running</string>
+	<string name="status_stopped">Proxy is stopped</string>
+	<string name="start">Start</string>
+	<string name="stop">Stop</string>
+	<string name="start_hint">Finish the setup below to be able to start the proxy.</string>
+	<string name="auto_start_failed">Auto-start could not be enabled: %1$s</string>
+
+	<string name="setup">Setup</string>
+	<string name="setup_summary">%1$s · Auto-start active</string>
+	<string name="section_expanded">Expanded</string>
+	<string name="section_collapsed">Collapsed</string>
+	<string name="step_done">Done</string>
+	<string name="step_pending">Not done yet</string>
+	<string name="perms_title">Grant permissions</string>
+	<string name="perms_desc">The app needs access to nearby devices to talk to the car over Bluetooth and Wi-Fi, and permission to show a notification while the proxy is running.</string>
+	<string name="perms_grant">Grant permissions</string>
+	<string name="car_title">Choose your car</string>
+	<string name="car_desc">Select the car from your paired Bluetooth devices. Pair the phone with the car in the Bluetooth settings first if it is not listed.</string>
+	<string name="car_none">No paired Bluetooth devices were found.</string>
+	<string name="car_unknown">Unknown device</string>
+	<string name="auto_title">Enable auto-start</string>
+	<string name="auto_desc">The phone remembers the car as a companion device, so the proxy starts automatically whenever the car is nearby and connected.</string>
+	<string name="auto_on">Auto-start is enabled for this car.</string>
+	<string name="auto_enable">Enable auto-start</string>
+	<string name="auto_disable">Disable auto-start</string>
+
+	<string name="options">Options</string>
+	<string name="dpi">Screen density (DPI)</string>
+	<string name="dpi_desc">Overrides the density of the Android Auto screen in the car. Leave it empty to use the car\'s default.</string>
+	<string name="no_tap">No tap restriction</string>
+	<string name="no_tap_desc">Hides the car\'s speed from Android Auto, so it does not limit taps and list scrolling while driving.</string>
+	<string name="video">Video in motion</string>
+	<string name="video_desc">Hides the car\'s motion sensors from Android Auto, so video can play on the car screen while driving. This is a safety risk: watching video while driving is dangerous and may be illegal. The driver is solely responsible.</string>
+	<string name="dev">Developer mode</string>
+	<string name="dev_desc">Enables the Android Auto capabilities for testing and development.</string>
+	<string name="changes_hint">Changes take effect the next time the proxy connects to the car.</string>
+
+	<string name="diag">Diagnostics</string>
+	<string name="diag_toggle">Detailed logging</string>
+	<string name="diag_desc">Saves more detailed logs on the phone, which costs a little battery and storage. The logs never contain passwords or keys, but they may include device names and addresses.</string>
+	<string name="diag_bt">For Bluetooth connection problems: Android only lets apps read their own logs, so please also enable Developer options &gt; “Enable Bluetooth HCI snoop log”, turn Bluetooth off and on again, reproduce the problem, then create a bug report with Developer options &gt; “Take bug report”.</string>
+	<string name="share">Share diagnostic report</string>
+	<string name="clear">Clear logs</string>
+
+	<string name="update">Updates</string>
+	<string name="update_version">Installed version: %1$s</string>
+	<string name="update_auto">Automatic updates</string>
+	<string name="update_auto_desc">Checks GitHub for a new release once a day on an unmetered network and installs it while the proxy is not running. To install without confirmation, allow the app to install unknown apps; otherwise a notification asks to confirm the update.</string>
+	<string name="update_check">Check for updates</string>
+	<string name="update_install">Install version %1$s</string>
+	<string name="update_checking">Checking for updates…</string>
+	<string name="update_latest">The latest version is installed.</string>
+	<string name="update_available">Version %1$s is available.</string>
+	<string name="update_downloading">Downloading version %1$s…</string>
+	<string name="update_installing">Installing the update…</string>
+	<string name="update_confirm">Confirm the update installation.</string>
+	<string name="update_notification">AA Proxy update</string>
+	<string name="update_proxy_running">stop the proxy first</string>
+	<string name="update_failed">Update failed: %1$s</string>
+
+	<string name="help">Tips</string>
+	<string name="tip_bt">Bluetooth and Wi-Fi must be turned on, and the car must be paired with the phone beforehand.</string>
+	<string name="tip_accept">On the first connection, the car may ask whether to use this device for Android Auto. Accept it.</string>
+	<string name="tip_wireless">Disable wireless Android Auto in the Android Auto settings: tap the version 10 times to enable the dev mode, open the menu and choose “Developer settigs”.</string>
+	<string name="tip_hus">Before the drive, start the head unit server: in the Android Auto settings, open the menu and choose “Start head unit server”.</string>
+</resources>

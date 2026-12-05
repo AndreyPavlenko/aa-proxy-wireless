@@ -1,0 +1,112 @@
+# AA Proxy Wireless
+
+An Android port of [aa-proxy-rs](https://github.com/aa-proxy/aa-proxy-rs). Many thanks to the aa-proxy-rs developers, whose work this app is based on.
+
+## How it differs from aa-proxy-rs
+
+- **No intermediate device.** The proxy runs directly on the phone; no extra hardware such as a Raspberry Pi is needed.
+- **Wireless only.** The app talks to the head unit wirelessly (Bluetooth and Wi-Fi), not over USB, so only head units with wireless Android Auto are supported.
+
+## Requirements
+
+- Android 13 (API 33) or newer (`arm64-v8a`).
+- A head unit that supports wireless Android Auto.
+
+## Features
+
+- **Auto-start** via Companion Device Manager when the paired car connects.
+- **Screen density (DPI)** override for the Android Auto display.
+- **No tap restriction** — hides vehicle speed from Android Auto so tap and scroll limits are not triggered while driving.
+- **Video in motion** — hides vehicle motion sensors from Android Auto so video can play while driving. *Warning: watching video while driving is dangerous and may be illegal; the driver is solely responsible.*
+- **Developer mode** — enables Android Auto testing and development capabilities.
+- **On-screen notifications API** — allows other apps to draw overlay bitmaps on the car screen.
+- **Automatic updates** — optional daily check against GitHub Releases.
+
+## Setup
+
+1. Install the APK from [GitHub Releases](https://github.com/AndreyPavlenko/aa-proxy-wireless/releases).
+2. Pair the phone with the car over Bluetooth and turn on Wi-Fi.
+3. Open the app, grant the required permissions, choose your car, and enable auto-start.
+4. Disable wireless Android Auto in the Android Auto settings so Android Auto connects through the proxy: tap the version number 10 times to enable developer mode, open the menu, choose "Developer settings", and disable "Wireless Android Auto".
+5. Start the Android Auto head unit server: in Android Auto settings, open the menu and choose "Start head unit server".
+6. On the first connection, accept the prompt on the car screen if it asks whether to use this device for Android Auto.
+
+## On-screen notifications API
+
+Other apps can display overlays on the Android Auto head unit screen and observe proxy lifecycle events while the proxy runs.
+
+All broadcasts use the normal permission `me.aap.aaproxy.permission.OVERLAY`, which the integrating app must declare:
+
+```xml
+<uses-permission android:name="me.aap.aaproxy.permission.OVERLAY" />
+```
+
+### Showing or hiding an overlay
+
+- Broadcast action: `me.aap.aaproxy.action.OVERLAY` (target package `me.aap.aaproxy`).
+- Extras:
+  - `image` (`ByteArray`): image encoded as PNG, WebP, or JPEG, at most 4096 px per side. If absent or `null`, the current overlay is hidden.
+  - `x`, `y` (`Float`, `0..1`, defaults `0.5` and `0.0`): relative position inside the visible area (`0` is left/top, `1` is right/bottom).
+  - `timeout` (`Long`, ms, default `5000`, clamped to `100..60000`): how long the bitmap is shown.
+- Each broadcast replaces the previous bitmap, position, and timeout.
+- The timeout starts when the bitmap first appears on screen (about 0.3 s). If it does not appear within 5 s, it is dropped.
+- The bitmap is drawn 1:1, scaled down if it is larger than the visible area.
+- Limits: H.264 video sessions only. Keep the encoded image well under 500 KB because of the Binder limit on intent size.
+
+```kotlin
+val png = ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+val intent =
+    Intent("me.aap.aaproxy.action.OVERLAY")
+        .setPackage("me.aap.aaproxy")
+        .putExtra("image", png)
+        .putExtra("x", 0.5f)
+        .putExtra("y", 0f)
+        .putExtra("timeout", 5000L)
+context.sendBroadcast(intent)
+```
+
+### Session lifecycle broadcasts
+
+The proxy sends the following broadcasts (guarded by `me.aap.aaproxy.permission.OVERLAY`) to both runtime and manifest-registered receivers:
+
+- `me.aap.aaproxy.action.STARTED` — sent when the car's video geometry is known, and again if it changes. Extras (`Int`, in video pixels except `dpi`):
+  - `width`, `height`: full video dimensions.
+  - `view_x`, `view_y`, `view_width`, `view_height`: visible area inside the video frame.
+  - `dpi`: effective screen density.
+- `me.aap.aaproxy.action.STOPPED` — sent when the proxy stops.
+
+## Building from source
+
+Prerequisites (Linux `x86_64` host for the NDK toolchain path in `app/build.gradle.kts`):
+
+- JDK 17+
+- Android SDK (compileSdk and NDK versions are defined in [`gradle/libs.versions.toml`](gradle/libs.versions.toml))
+- Rust stable toolchain with the `aarch64-linux-android` target:
+  ```bash
+  rustup target add aarch64-linux-android
+  ```
+
+Create `local.properties` in the repository root with the Android Auto TLS certificates directory (containing `hu_cert.pem`, `hu_key.pem`, `md_cert.pem`, and `md_key.pem`):
+
+```properties
+sdk.dir=/path/to/android-sdk
+aa.certs.dir=/path/to/certs
+```
+
+For signed release builds, also set `storeFile`, `storePassword`, `keyAlias`, and `keyPassword` in `local.properties`.
+
+Build and test:
+
+```bash
+# Run Rust core unit tests
+(cd core && cargo test --locked)
+
+# Build the Android APK
+./gradlew :app:assembleRelease
+```
+
+## License
+
+This project is licensed under the GNU General Public License v2.0 only (`GPL-2.0-only`). See [`LICENSE`](LICENSE) for the full text.
+
+Portions of the Rust proxy core (`core/`) are ported from [aa-proxy-rs](https://github.com/aa-proxy/aa-proxy-rs) (Copyright (C) Mariusz Białończyk and aa-proxy-rs contributors), licensed under `GPL-2.0-only`.

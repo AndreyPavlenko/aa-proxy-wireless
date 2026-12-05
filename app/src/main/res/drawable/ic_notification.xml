@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+	android:width="24dp"
+	android:height="24dp"
+	android:viewportWidth="56"
+	android:viewportHeight="56">
+	<group
+		android:translateX="-26"
+		android:translateY="-26">
+		<path
+			android:pathData="@string/icon_wave_outer"
+			android:strokeColor="#FFFFFF"
+			android:strokeWidth="3.8"
+			android:strokeLineCap="round" />
+		<path
+			android:pathData="@string/icon_wave_inner"
+			android:strokeColor="#FFFFFF"
+			android:strokeWidth="3.8"
+			android:strokeLineCap="round" />
+		<path
+			android:pathData="@string/icon_delta"
+			android:fillColor="#FFFFFF" />
+		<path
+			android:pathData="@string/icon_echo"
+			android:strokeColor="#FFFFFF"
+			android:strokeWidth="4.8"
+			android:strokeLineCap="round"
+			android:strokeLineJoin="round" />
+	</group>
+</vector>
