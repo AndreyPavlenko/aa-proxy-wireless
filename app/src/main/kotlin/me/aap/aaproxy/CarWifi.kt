@@ -88,10 +88,17 @@ class CarWifi(
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .setNetworkSpecifier(spec)
                 .build()
-        // Apps can't toggle Wi-Fi since Q; ask the user. The request below waits until Wi-Fi is on.
+        // Apps can't toggle Wi-Fi since Q; ask the user and wait: a request made while Wi-Fi is off fails at once
+        // (Android 17: onUnavailable in ~40 ms), which cost a cold start a whole attempt.
         if (!wm.isWifiEnabled) {
             Diag.log { "Wi-Fi off, opening Wi-Fi panel" }
             ctx.startActivity(Intent(Settings.Panel.ACTION_WIFI).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            val deadline = SystemClock.elapsedRealtime() + timeoutMs
+            while (!wm.isWifiEnabled) {
+                if (closed.await(250, TimeUnit.MILLISECONDS)) throw IOException("car Wi-Fi closed")
+                if (SystemClock.elapsedRealtime() > deadline) throw IOException("Wi-Fi is off")
+            }
+            Diag.log { "Wi-Fi on" }
         }
         synchronized(lock) {
             if (closed.count == 0L) throw IOException("car Wi-Fi closed")
