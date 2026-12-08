@@ -6,8 +6,8 @@ android-ndk = "30.0.16248370"
 android-targetSdk = "37"
 androidx-activity = "1.13.0"
 composeMultiplatform = "1.13.0"
-kotlin = "2.4.21"
-material3 = "1.13.0-rc01"
+kotlin = "2.5.0"
+material3 = "1.13.0"
 
 [libraries]
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "androidx-activity" }
