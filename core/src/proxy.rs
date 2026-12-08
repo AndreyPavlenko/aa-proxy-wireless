@@ -3,7 +3,7 @@
 
 use crate::frame::{self, Header, ENCRYPTED, FIRST, LAST, MASK};
 use crate::overlay::{Codec, Overlay};
-use crate::patch::{Opts, Patcher};
+use crate::patch::{log_services, Opts, Patcher};
 use crate::protos::ControlMessageType::MESSAGE_ENCAPSULATED_SSL;
 use crate::{diag, tls, Result};
 use log::{debug, info, warn};
@@ -207,6 +207,8 @@ impl Rewriter {
         let (flags, _, mut msg) = e.remove();
         if h.ch == 0 {
             car_control(&msg, self.diag)?;
+            // Before patching: what the car itself declares (e.g. an instrument cluster navigation channel)
+            log_services(&msg);
         }
         self.patcher.car_to_phone(h.ch, &mut msg)?;
         if !ov.car(h.ch, &mut msg) {
