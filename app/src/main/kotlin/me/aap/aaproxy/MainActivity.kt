@@ -231,6 +231,24 @@ class MainActivity : ComponentActivity() {
                         lifecycleScope.launch(Dispatchers.IO) { Diag.update(applicationContext) }
                     }
                     Hint(stringResource(R.string.diag_bt))
+                    var target by remember { mutableStateOf(prefs.testHeadUnit) }
+                    OutlinedTextField(
+                        target,
+                        { v ->
+                            target = v.trim()
+                            prefs.testHeadUnit = target
+                        },
+                        Modifier.fillMaxWidth(),
+                        label = { Text(stringResource(R.string.test_hu)) },
+                        supportingText = { Text(stringResource(R.string.test_hu_desc)) },
+                        singleLine = true,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton({ ProxyService.startTest(applicationContext, target) }) {
+                            Text(stringResource(R.string.test_start))
+                        }
+                        OutlinedButton({ ProxyService.stop(applicationContext) }) { Text(stringResource(R.string.test_stop)) }
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilledTonalButton({ Diag.shareReport(this@MainActivity) }) { Text(stringResource(R.string.share)) }
                         OutlinedButton(
