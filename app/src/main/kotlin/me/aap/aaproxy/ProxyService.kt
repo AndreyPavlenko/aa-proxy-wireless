@@ -75,6 +75,10 @@ class ProxyService : Service() {
 
     // elapsedRealtime when the car's link last came up; 0 while it is absent
     @Volatile private var linkUp = 0L
+
+    // True while Native.run relays a session. The adapter leaves Bluetooth once Wi-Fi is up (even mid-session on a
+    // cold start), so its absence must not stop a live session: a car power-off ends it through the sockets instead.
+    @Volatile private var live = false
     private val stop = CountDownLatch(1)
     private val stopped get() = stop.count == 0L
 
@@ -112,7 +116,11 @@ class ProxyService : Service() {
         startForeground(1, notification(_status.value), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         if (intent?.action == ACTION_ABSENT) {
             linkUp = 0L
-            handler.postDelayed(stopSoon, ABSENT_GRACE_MS)
+            if (live) {
+                Diag.log { "Car absent during a live session; not stopping" }
+            } else {
+                handler.postDelayed(stopSoon, ABSENT_GRACE_MS)
+            }
             return START_NOT_STICKY
         }
         linkUp = SystemClock.elapsedRealtime()
@@ -227,6 +235,7 @@ class ProxyService : Service() {
                     }
                 val err =
                     try {
+                        live = true
                         status("Running")
                         handler.removeCallbacks(stopSoon)
                         Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
@@ -240,6 +249,7 @@ class ProxyService : Service() {
                             }
                         Native.run(phoneFd, carFd, certs.path, prefs.dpi, prefs.flags, if (Diag.on) 1 else 0)
                     } finally {
+                        live = false
                         closeAll(boot, wifi)
                     }
                 // A used-up server accepts but never answers
