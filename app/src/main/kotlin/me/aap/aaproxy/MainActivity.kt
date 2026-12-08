@@ -368,6 +368,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private companion object {
-        val PERMS = arrayOf(permission.BLUETOOTH_CONNECT, permission.NEARBY_WIFI_DEVICES, "android.permission.ACCESS_LOCAL_NETWORK", permission.POST_NOTIFICATIONS)
+        val PERMS =
+            arrayOf(permission.BLUETOOTH_CONNECT, permission.NEARBY_WIFI_DEVICES, permission.POST_NOTIFICATIONS) +
+                if (SDK_INT >= 37) arrayOf(permission.ACCESS_LOCAL_NETWORK) else emptyArray()
     }
 }
