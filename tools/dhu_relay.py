@@ -69,15 +69,19 @@ def pipe(src, dst, name, done):
             total += len(b)
             dst.sendall(b)
     except OSError as e:
-        print(f"{name}: {e}", flush=True)
+        # Once the other pipe has shut the sockets down, the error is that shutdown (WinError 10058), not a failure
+        if not done.is_set():
+            print(f"{name}: {e}", flush=True)
     finally:
         print(f"{name}: closed after {total} bytes", flush=True)
-        for s in (src, dst):
-            try:
-                s.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+        first = not done.is_set()
         done.set()
+        if first:
+            for s in (src, dst):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
 
 def main():
@@ -93,9 +97,15 @@ def main():
         except OSError as e:
             print(f"relay: {e}", flush=True)
         done = threading.Event()
-        threading.Thread(target=pipe, args=(p, d, "proxy->dhu", done), daemon=True).start()
-        threading.Thread(target=pipe, args=(d, p, "dhu->proxy", done), daemon=True).start()
-        done.wait()
+        pipes = [
+            threading.Thread(target=pipe, args=(p, d, "proxy->dhu", done), daemon=True),
+            threading.Thread(target=pipe, args=(d, p, "dhu->proxy", done), daemon=True),
+        ]
+        for x in pipes:
+            x.start()
+        # The first pipe to end shuts both sockets down, which ends the other; close only after both (no WinError 10038)
+        for x in pipes:
+            x.join()
         for s in (p, d):
             s.close()
         print("relay: session ended, waiting for the next one", flush=True)
