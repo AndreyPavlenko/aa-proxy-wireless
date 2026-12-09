@@ -15,6 +15,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.os.Build.VERSION.SDK_INT
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
@@ -93,6 +94,8 @@ class ProxyService : Service() {
 
     // elapsedRealtime when the car's link last came up; 0 while it is absent
     @Volatile private var linkUp = 0L
+
+    @Volatile private var active = false
     private val stop = CountDownLatch(1)
     private val stopped get() = stop.count == 0L
 
@@ -102,8 +105,10 @@ class ProxyService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private val stopSoon =
         Runnable {
-            Log.i(TAG, "Car absent; grace elapsed, stopping")
-            stopSelf()
+            if (!active) {
+                Log.i(TAG, "Car absent; grace elapsed, stopping")
+                stopSelf()
+            }
         }
 
     override fun onBind(intent: Intent?) = null
@@ -229,6 +234,11 @@ class ProxyService : Service() {
                 }
                 getSystemService(BluetoothManager::class.java).adapter.getRemoteDevice(mac)
             }
+        if (SDK_INT >= 37 &&
+            checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return status("Error: local network permission denied")
+        }
         val certs = installCerts()
         val wake =
             getSystemService(PowerManager::class.java)
@@ -253,6 +263,7 @@ class ProxyService : Service() {
                     }
                 val err =
                     try {
+                        active = true
                         status("Running")
                         handler.removeCallbacks(stopSoon)
                         Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
@@ -266,6 +277,9 @@ class ProxyService : Service() {
                             }
                         Native.run(phoneFd, carFd, certs.path, prefs.dpi, prefs.flags, if (Diag.on) 1 else 0)
                     } finally {
+                        // A grace elapsing between here and run()'s exit would replace the error status with "Stopped"
+                        handler.removeCallbacks(stopSoon)
+                        active = false
                         closeAll(boot, wifi)
                     }
                 // A used-up server accepts but never answers
@@ -276,9 +290,11 @@ class ProxyService : Service() {
                     )
                 status(err?.let { "Error: $it" + if (stale) " (restart the head unit server)" else "" } ?: "Stopped")
                 // The car ends sessions (reset, ByeBye) but may keep its Bluetooth link, so no presence event would restart it.
-                // On power-off the link drops within 1 s. Gearhead needs ~0.75 s to tear down: connecting to port 5277
-                // earlier consumes the server's single session.
-                if (stale || target != null || stop.await(2, TimeUnit.SECONDS) || linkUp == 0L) return
+                // On power-off the link drops within 1 s; some dongles (AAWireless) also drop Bluetooth after bootstrap, so
+                // linkUp is already 0 when the session ends. Gearhead needs ~0.75 s to tear down: connecting to port 5277
+                // earlier consumes the server's single session. No wait if already absent: stopSoon could fire in it and
+                // replace the error status with "Stopped".
+                if (stale || target != null || linkUp == 0L || stop.await(2, TimeUnit.SECONDS) || linkUp == 0L) return
                 // After the wait: WifiStartRequest may arrive shortly after the reset
                 boot = boot?.takeIf { it.restartRequested }
                 if (boot == null) wifi = null
