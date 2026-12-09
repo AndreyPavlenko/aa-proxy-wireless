@@ -130,7 +130,8 @@ class ProxyService : Service() {
         startForeground(1, notification(_status.value), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         if (intent?.action == ACTION_ABSENT) {
             linkUp = 0L
-            handler.postDelayed(stopSoon, ABSENT_GRACE_MS)
+            // A test session does not use the car: its Bluetooth coming and going must not stop it
+            if (test == null) handler.postDelayed(stopSoon, ABSENT_GRACE_MS)
             return START_NOT_STICKY
         }
         linkUp = SystemClock.elapsedRealtime()

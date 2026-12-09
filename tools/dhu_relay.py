@@ -6,6 +6,7 @@ Setup: adb reverse tcp:5000 tcp:5000; no "adb forward tcp:5277" (this relay owns
 Pairs one connection from each side and splices them; repeats for the next session.
 """
 
+import select
 import socket
 import sys
 import threading
@@ -22,17 +23,40 @@ def listen(port):
     return s
 
 
-def closed(s):
-    """True if the peer has closed `s` (EOF or reset); pending data counts as open."""
-    s.setblocking(False)
-    try:
-        return s.recv(1, socket.MSG_PEEK) == b""
-    except BlockingIOError:
-        return False
-    except OSError:
-        return True
-    finally:
-        s.setblocking(True)
+def pair(listeners):
+    """Accepts one live connection on each listener; returns them with the bytes each sent while waiting.
+
+    Waiting connections are read into a buffer, not peeked: a side that sent data and then hung up (e.g. a DHU that
+    exited after its version request) is seen as closed and replaced by the next one, so a dead side is never paired.
+    """
+    conn, buf = {}, {}
+    while len(conn) < len(listeners):
+        ready, _, _ = select.select(list(listeners.values()) + list(conn.values()), [], [])
+        for s in ready:
+            key = next((k for k, l in listeners.items() if l is s), None)
+            if key is not None:
+                c, addr = s.accept()
+                c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                print(f"relay: {key} connected from {addr}", flush=True)
+                if key in conn:
+                    print(f"relay: {key} replaced by a newer connection", flush=True)
+                    conn[key].close()
+                conn[key], buf[key] = c, b""
+                continue
+            key = next((k for k, c in conn.items() if c is s), None)
+            if key is None:  # closed or replaced earlier in this pass
+                continue
+            try:
+                b = s.recv(65536)
+            except OSError:
+                b = b""
+            if b:
+                buf[key] += b
+            else:
+                print(f"relay: {key} closed while waiting for its pair, waiting for a new one", flush=True)
+                s.close()
+                del conn[key], buf[key]
+    return conn, buf
 
 
 def pipe(src, dst, name, done):
@@ -61,26 +85,14 @@ def main():
     print(f"relay: proxy on :{CAR_PORT}, DHU on :{DHU_PORT}", flush=True)
     while True:
         # Either side may come first; both must be paired before bytes flow
-        got = {}
-
-        def accept(l, key):
-            got[key], addr = l.accept()
-            got[key].setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            print(f"relay: {key} connected from {addr}", flush=True)
-
-        t = [threading.Thread(target=accept, args=a) for a in ((proxy_l, "proxy"), (dhu_l, "dhu"))]
-        for x in t:
-            x.start()
-        for x in t:
-            x.join()
-        # A side that already hung up while waiting for its pair (e.g. a timed-out proxy session): take the next one
-        for key, l in (("proxy", proxy_l), ("dhu", dhu_l)):
-            while closed(got[key]):
-                print(f"relay: {key} already closed, waiting for a new one", flush=True)
-                got[key].close()
-                accept(l, key)
-        done = threading.Event()
+        got, early = pair({"proxy": proxy_l, "dhu": dhu_l})
         p, d = got["proxy"], got["dhu"]
+        try:
+            d.sendall(early["proxy"])
+            p.sendall(early["dhu"])
+        except OSError as e:
+            print(f"relay: {e}", flush=True)
+        done = threading.Event()
         threading.Thread(target=pipe, args=(p, d, "proxy->dhu", done), daemon=True).start()
         threading.Thread(target=pipe, args=(d, p, "dhu->proxy", done), daemon=True).start()
         done.wait()
