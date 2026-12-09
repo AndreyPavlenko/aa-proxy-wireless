@@ -134,10 +134,10 @@ fn service_kind(s: &Service) -> String {
                 .iter()
                 .map(|c| {
                     let res = format!("{:?}", c.codec_resolution());
-                    let fps = if c.frame_rate == Some(VideoFrameRateType::VIDEO_FPS_60.into()) {
-                        60
-                    } else {
-                        30
+                    // An omitted frame_rate means the enum's first value, VIDEO_FPS_60
+                    let fps = match c.frame_rate() {
+                        VideoFrameRateType::VIDEO_FPS_60 => 60,
+                        VideoFrameRateType::VIDEO_FPS_30 => 30,
                     };
                     let codec = if c.video_codec_type.is_some() {
                         format!(" {:?}", c.video_codec_type())
@@ -169,18 +169,17 @@ fn service_kind(s: &Service) -> String {
         );
     }
     if let Some(v) = s.vendor_extension_service.as_ref() {
-        let data = v.data();
-        let hex: String = data.iter().take(64).map(|b| format!("{b:02x}")).collect();
+        // Escaped like the name, so an entry cannot break the line; the opaque payload may identify the car: size only
+        let apps: Vec<String> = v
+            .package_white_list
+            .iter()
+            .map(|a| format!("{a:?}"))
+            .collect();
         return format!(
-            "vendor_extension(name={:?} apps=[{}] data={}B{})",
+            "vendor_extension(name={:?} apps=[{}] data={}B)",
             v.service_name(),
-            v.package_white_list.join(" "),
-            data.len(),
-            if hex.is_empty() {
-                String::new()
-            } else {
-                format!(" {hex}")
-            }
+            apps.join(" "),
+            v.data().len()
         );
     }
     if let Some(src) = s.sensor_source_service.as_ref() {
@@ -611,17 +610,17 @@ mod tests {
         let mut r: ServiceDiscoveryResponse = parse(&sdr());
         assert_eq!(
             services(&r),
-            "1:video_sink(DISPLAY_TYPE_MAIN: 800x480@30 margins 0x0 dpi 140; 800x480@30 margins 0x0 dpi 160), 2:sensors(SENSOR_SPEED SENSOR_GEAR SENSOR_GYROSCOPE_DATA)"
+            "1:video_sink(DISPLAY_TYPE_MAIN: 800x480@60 margins 0x0 dpi 140; 800x480@60 margins 0x0 dpi 160), 2:sensors(SENSOR_SPEED SENSOR_GEAR SENSOR_GYROSCOPE_DATA)"
         );
         let mut ext = Service::new();
         ext.set_id(10);
         let v = ext.vendor_extension_service.mut_or_insert_default();
         v.set_service_name("com.example.ext".into());
-        v.package_white_list = vec!["a.b".into(), "c.d".into()];
+        v.package_white_list = vec!["a.b".into(), "c\nd".into()];
         v.set_data(vec![0xab, 0x01]);
         r.services.push(ext);
         assert!(services(&r).ends_with(
-            ", 10:vendor_extension(name=\"com.example.ext\" apps=[a.b c.d] data=2B ab01)"
+            ", 10:vendor_extension(name=\"com.example.ext\" apps=[\"a.b\" \"c\\nd\"] data=2B)"
         ));
         let mut nav = Service::new();
         nav.set_id(8);
