@@ -95,8 +95,9 @@ class CarWifi(
             ctx.startActivity(Intent(Settings.Panel.ACTION_WIFI).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             val deadline = SystemClock.elapsedRealtime() + timeoutMs
             while (!wm.isWifiEnabled) {
-                if (closed.await(250, TimeUnit.MILLISECONDS)) throw IOException("car Wi-Fi closed")
-                if (SystemClock.elapsedRealtime() > deadline) throw IOException("Wi-Fi is off")
+                val left = deadline - SystemClock.elapsedRealtime()
+                if (left <= 0) throw IOException("Wi-Fi is off")
+                if (closed.await(minOf(250L, left), TimeUnit.MILLISECONDS)) throw IOException("car Wi-Fi closed")
             }
             Diag.log { "Wi-Fi on" }
         }
