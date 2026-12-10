@@ -100,6 +100,120 @@ fn put<T: PartialEq>(f: &mut Option<T>, v: T) -> bool {
     changed
 }
 
+/// Logs the services the car declares, if `msg` (`[msg_id u16 BE][protobuf]`, ch0) is its ServiceDiscoveryResponse.
+/// Only service kinds: no make/model/vehicle id.
+pub fn log_services(msg: &[u8]) {
+    let Some(&id) = msg.first_chunk::<2>() else {
+        return;
+    };
+    if u16::from_be_bytes(id) != MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16 {
+        return;
+    }
+    match ServiceDiscoveryResponse::parse_from_bytes(&msg[2..]) {
+        Ok(sdr) => info!("car: services {}", services(&sdr)),
+        Err(e) => warn!("car: ServiceDiscoveryResponse parse failed: {e}"),
+    }
+}
+
+fn services(sdr: &ServiceDiscoveryResponse) -> String {
+    sdr.services
+        .iter()
+        .map(|s| format!("{}:{}", s.id(), service_kind(s)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn service_kind(s: &Service) -> String {
+    if let Some(m) = s.media_sink_service.as_ref() {
+        return if m.video_configs.is_empty() {
+            format!("audio_sink({:?})", m.audio_type())
+        } else {
+            // Every configuration the car offers: resolution, fps, margins, dpi, codec
+            let configs: Vec<String> = m
+                .video_configs
+                .iter()
+                .map(|c| {
+                    let res = format!("{:?}", c.codec_resolution());
+                    // An omitted frame_rate means the enum's first value, VIDEO_FPS_60
+                    let fps = match c.frame_rate() {
+                        VideoFrameRateType::VIDEO_FPS_60 => 60,
+                        VideoFrameRateType::VIDEO_FPS_30 => 30,
+                    };
+                    let codec = if c.video_codec_type.is_some() {
+                        format!(" {:?}", c.video_codec_type())
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{}@{fps} margins {}x{} dpi {}{codec}",
+                        res.trim_start_matches("VIDEO_"),
+                        c.width_margin(),
+                        c.height_margin(),
+                        c.density()
+                    )
+                })
+                .collect();
+            format!("video_sink({:?}: {})", m.display_type(), configs.join("; "))
+        };
+    }
+    if let Some(n) = s.navigation_status_service.as_ref() {
+        let image = n
+            .image_options
+            .as_ref()
+            .map(|i| format!(" {}x{}x{}bit", i.width(), i.height(), i.colour_depth_bits()))
+            .unwrap_or_default();
+        return format!(
+            "NAVIGATION_STATUS({:?} every {}ms{image})",
+            n.type_(),
+            n.minimum_interval_ms()
+        );
+    }
+    if let Some(v) = s.vendor_extension_service.as_ref() {
+        // Escaped like the name, so an entry cannot break the line; the opaque payload may identify the car: size only
+        let apps: Vec<String> = v
+            .package_white_list
+            .iter()
+            .map(|a| format!("{a:?}"))
+            .collect();
+        return format!(
+            "vendor_extension(name={:?} apps=[{}] data={}B)",
+            v.service_name(),
+            apps.join(" "),
+            v.data().len()
+        );
+    }
+    if let Some(src) = s.sensor_source_service.as_ref() {
+        let list: Vec<String> = src
+            .sensors
+            .iter()
+            .map(|x| format!("{:?}", x.sensor_type()))
+            .collect();
+        return format!("sensors({})", list.join(" "));
+    }
+    let kind = if s.input_source_service.is_some() {
+        "input"
+    } else if s.media_source_service.is_some() {
+        "mic"
+    } else if s.bluetooth_service.is_some() {
+        "bluetooth"
+    } else if s.radio_service.is_some() {
+        "radio"
+    } else if s.media_playback_service.is_some() {
+        "media_status"
+    } else if s.phone_status_service.is_some() {
+        "phone_status"
+    } else if s.media_browser_service.is_some() {
+        "media_browser"
+    } else if s.generic_notification_service.is_some() {
+        "notifications"
+    } else if s.wifi_projection_service.is_some() {
+        "wifi_projection"
+    } else {
+        "unknown"
+    };
+    kind.into()
+}
+
 /// The car's main video sink.
 pub fn main_video(m: &MediaSinkService) -> bool {
     m.display_type() == DisplayType::DISPLAY_TYPE_MAIN && !m.video_configs.is_empty()
@@ -489,5 +603,38 @@ mod tests {
         );
         assert_eq!(sensor_types(&r), [SENSOR_GEAR]);
         assert_eq!(r.model(), DHU_MODEL);
+    }
+
+    #[test]
+    fn services_listed() {
+        let mut r: ServiceDiscoveryResponse = parse(&sdr());
+        assert_eq!(
+            services(&r),
+            "1:video_sink(DISPLAY_TYPE_MAIN: 800x480@60 margins 0x0 dpi 140; 800x480@60 margins 0x0 dpi 160), 2:sensors(SENSOR_SPEED SENSOR_GEAR SENSOR_GYROSCOPE_DATA)"
+        );
+        let mut ext = Service::new();
+        ext.set_id(10);
+        let v = ext.vendor_extension_service.mut_or_insert_default();
+        v.set_service_name("com.example.ext".into());
+        v.package_white_list = vec!["a.b".into(), "c\nd".into()];
+        v.set_data(vec![0xab, 0x01]);
+        r.services.push(ext);
+        assert!(services(&r).ends_with(
+            ", 10:vendor_extension(name=\"com.example.ext\" apps=[\"a.b\" \"c\\nd\"] data=2B)"
+        ));
+        let mut nav = Service::new();
+        nav.set_id(8);
+        let n = nav.navigation_status_service.mut_or_insert_default();
+        n.set_minimum_interval_ms(500);
+        n.set_type(navigation_status_service::InstrumentClusterType::IMAGE);
+        let i = n.image_options.mut_or_insert_default();
+        i.set_width(256);
+        i.set_height(256);
+        i.set_colour_depth_bits(16);
+        r.services.push(nav);
+        assert!(services(&r).ends_with(", 8:NAVIGATION_STATUS(IMAGE every 500ms 256x256x16bit)"));
+        // Not a ServiceDiscoveryResponse, too short: ignored
+        log_services(&frame(SENSOR_MESSAGE_BATCH as u16, &SensorBatch::new()));
+        log_services(&[0]);
     }
 }
