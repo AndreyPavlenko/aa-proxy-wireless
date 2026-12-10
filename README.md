@@ -77,7 +77,7 @@ The proxy sends the following broadcasts (guarded by `me.aap.aaproxy.permission.
 
 ## Building from source
 
-Prerequisites (Linux `x86_64` host for the NDK toolchain path in `app/build.gradle.kts`):
+Prerequisites (Linux, Windows or macOS `x86_64` host; `app/build.gradle.kts` picks the matching NDK toolchain):
 
 - JDK 17+
 - Android SDK (compileSdk and NDK versions are defined in [`gradle/libs.versions.toml`](gradle/libs.versions.toml))
@@ -104,6 +104,30 @@ Build and test:
 # Build the Android APK
 ./gradlew :app:assembleRelease
 ```
+
+## Testing without a car
+
+A session can run against Google's Desktop Head Unit (DHU) emulator on a computer instead of the car, without Bluetooth and Wi-Fi: the protocol, the patches and the overlay all work as in the car (the Bluetooth bootstrap and the car Wi-Fi are skipped).
+
+```
+Android Auto <-> proxy <-> phone 127.0.0.1:5000 --adb reverse--> PC :5000 <-> tools/dhu_relay.py <-> PC :5277 <-> DHU
+```
+
+The proxy and the DHU both connect as clients, so `tools/dhu_relay.py` pairs them.
+
+1. Install the DHU: `sdkmanager "extras;google;auto"`.
+2. Connect the phone over USB and run:
+   ```bash
+   adb reverse tcp:5000 tcp:5000
+   python tools/dhu_relay.py
+   ```
+   Do not `adb forward tcp:5277`: the relay listens on port 5277 of the computer.
+3. On the phone, start the Android Auto head unit server (it serves one session per start).
+4. Start the DHU in its own console (it exits when its console closes), e.g. `desktop-head-unit -c config/default_720p.ini`.
+5. In the app: Diagnostics → Test head unit `127.0.0.1:5000` → **Start test session**, once.
+
+The certificates must be the real ones (as for the car): the DHU rejects the test certificates.
+DHU console commands such as `day` and `night` switch the night mode sensor.
 
 ## License
 

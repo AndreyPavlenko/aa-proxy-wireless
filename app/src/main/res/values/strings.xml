@@ -40,6 +40,11 @@
 	<string name="dev_desc">Enables the Android Auto capabilities for testing and development.</string>
 	<string name="changes_hint">Changes take effect the next time the proxy connects to the car.</string>
 
+	<string name="test_hu">Test head unit (host:port)</string>
+	<string name="test_hu_desc">For development: one session against a head unit emulator instead of the car, without Bluetooth and Wi-Fi (see README, Testing without a car).</string>
+	<string name="test_start">Start test session</string>
+	<string name="test_stop">Stop</string>
+
 	<string name="diag">Diagnostics</string>
 	<string name="diag_toggle">Detailed logging</string>
 	<string name="diag_desc">Saves more detailed logs on the phone, which costs a little battery and storage. The logs never contain passwords or keys, but they may include device names and addresses.</string>

@@ -138,11 +138,20 @@ val coreBuild =
 				.dir("cargo")
 				.get()
 				.asFile
+		val os = System.getProperty("os.name").lowercase()
+		val windows = os.startsWith("windows")
+		val host =
+			when {
+				windows -> "windows-x86_64"
+				os.startsWith("mac") -> "darwin-x86_64"
+				else -> "linux-x86_64"
+			}
 		val bin =
 			androidComponents.sdkComponents.sdkDirectory.get().asFile.resolve(
-				"ndk/${libs.versions.android.ndk.get()}/toolchains/llvm/prebuilt/linux-x86_64/bin",
+				"ndk/${libs.versions.android.ndk.get()}/toolchains/llvm/prebuilt/$host/bin",
 			)
-		val clang = bin.resolve("$coreTarget${libs.versions.android.minSdk.get()}-clang").path
+		// On Windows the NDK's per-API clang wrappers are .cmd scripts
+		val clang = bin.resolve("$coreTarget${libs.versions.android.minSdk.get()}-clang" + if (windows) ".cmd" else "").path
 		val prefix = "CARGO_TARGET_${coreTarget.uppercase().replace('-', '_')}"
 		val cc = coreTarget.replace('-', '_')
 		workingDir(rootProject.file("core"))
@@ -151,7 +160,7 @@ val coreBuild =
 		environment("${prefix}_RUSTFLAGS", "-C link-arg=-Wl,-z,max-page-size=16384")
 		// ring builds C/asm through the cc crate.
 		environment("CC_$cc", clang)
-		environment("AR_$cc", bin.resolve("llvm-ar").path)
+		environment("AR_$cc", bin.resolve("llvm-ar" + if (windows) ".exe" else "").path)
 		commandLine("cargo", "build", "--release", "--locked", "--target", coreTarget)
 		doLast {
 			out

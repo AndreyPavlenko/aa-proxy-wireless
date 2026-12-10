@@ -30,6 +30,7 @@ import java.io.Closeable
 import java.io.IOException
 import java.net.ConnectException
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -46,6 +47,10 @@ class ProxyService : Service() {
         // carries no L2CAP at all until Bluetooth is restarted. So RFCOMM waits for a link this old.
         private const val SETTLE_MS = 3_000L
         private const val ACTION_ABSENT = "me.aap.aaproxy.ABSENT"
+
+        // One session against a test head unit at host:port (EXTRA_TARGET), skipping Bluetooth and Wi-Fi
+        private const val ACTION_TEST = "me.aap.aaproxy.TEST"
+        private const val EXTRA_TARGET = "target"
         private val _status = MutableStateFlow("Stopped")
         private val _running = MutableStateFlow(false)
         private var session: Thread? = null
@@ -54,6 +59,16 @@ class ProxyService : Service() {
 
         fun start(ctx: Context) {
             ctx.startForegroundService(Intent(ctx, ProxyService::class.java))
+        }
+
+        /** A test session, e.g. with the Desktop Head Unit reached through `adb reverse` (see README). */
+        fun startTest(
+            ctx: Context,
+            target: String,
+        ) {
+            ctx.startForegroundService(
+                Intent(ctx, ProxyService::class.java).setAction(ACTION_TEST).putExtra(EXTRA_TARGET, target),
+            )
         }
 
         // Car went away: debounced stop (see ACTION_ABSENT in onStartCommand), not an immediate teardown.
@@ -73,6 +88,9 @@ class ProxyService : Service() {
 
     // Session thread only: the car Wi-Fi kept joined along with boot
     private var wifi: CarWifi? = null
+
+    // host:port of a test head unit for this instance's session; null for the car
+    @Volatile private var test: String? = null
 
     // elapsedRealtime when the car's link last came up; 0 while it is absent
     @Volatile private var linkUp = 0L
@@ -117,12 +135,14 @@ class ProxyService : Service() {
         startForeground(1, notification(_status.value), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         if (intent?.action == ACTION_ABSENT) {
             linkUp = 0L
-            handler.postDelayed(stopSoon, ABSENT_GRACE_MS)
+            // A test session does not use the car: its Bluetooth coming and going must not stop it
+            if (test == null) handler.postDelayed(stopSoon, ABSENT_GRACE_MS)
             return START_NOT_STICKY
         }
         linkUp = SystemClock.elapsedRealtime()
         handler.removeCallbacks(stopSoon)
         if (own?.isAlive != true) {
+            test = if (intent?.action == ACTION_TEST) intent.getStringExtra(EXTRA_TARGET) else null
             synchronized(ProxyService) {
                 val prev = session
                 _running.value = true
@@ -202,18 +222,24 @@ class ProxyService : Service() {
     @SuppressLint("WakelockTimeout")
     private fun session() {
         val prefs = Prefs(this)
-        val mac = prefs.carAddress ?: return status("Error: no car selected")
-        if (carAssociation(mac) == null) return status("Error: enable auto-start for the car first")
-        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-            return status("Error: Bluetooth permission denied")
-        }
+        val target = test
+        val device =
+            if (target != null) {
+                null
+            } else {
+                val mac = prefs.carAddress ?: return status("Error: no car selected")
+                if (carAssociation(mac) == null) return status("Error: enable auto-start for the car first")
+                if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                    return status("Error: Bluetooth permission denied")
+                }
+                getSystemService(BluetoothManager::class.java).adapter.getRemoteDevice(mac)
+            }
         if (SDK_INT >= 37 &&
             checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
         ) {
             return status("Error: local network permission denied")
         }
         val certs = installCerts()
-        val device = getSystemService(BluetoothManager::class.java).adapter.getRemoteDevice(mac)
         val wake =
             getSystemService(PowerManager::class.java)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:session")
@@ -224,7 +250,7 @@ class ProxyService : Service() {
             while (true) {
                 val (phone, car) =
                     try {
-                        connect(device)
+                        if (device == null) connectTest(target!!) else connect(device)
                     } catch (e: IOException) {
                         boot = null
                         wifi = null
@@ -268,7 +294,7 @@ class ProxyService : Service() {
                 // linkUp is already 0 when the session ends. Gearhead needs ~0.75 s to tear down: connecting to port 5277
                 // earlier consumes the server's single session. No wait if already absent: stopSoon could fire in it and
                 // replace the error status with "Stopped".
-                if (stale || linkUp == 0L || stop.await(2, TimeUnit.SECONDS) || linkUp == 0L) return
+                if (stale || target != null || linkUp == 0L || stop.await(2, TimeUnit.SECONDS) || linkUp == 0L) return
                 // After the wait: WifiStartRequest may arrive shortly after the reset
                 boot = boot?.takeIf { it.restartRequested }
                 if (boot == null) wifi = null
@@ -319,11 +345,26 @@ class ProxyService : Service() {
             car = new.connectTcp(net, ep.ip, ep.port)
         }
         track(car)
+        // Last step: each accepted connection consumes the server's single session
+        return headUnitServer() to car
+    }
+
+    /** A test head unit at host:port instead of the car: no Bluetooth, no car Wi-Fi. */
+    private fun connectTest(target: String): Pair<Socket, Socket> {
+        val host = target.substringBeforeLast(':', "").ifEmpty { "127.0.0.1" }
+        val port = target.substringAfterLast(':').toIntOrNull() ?: throw IOException("test head unit must be host:port")
+        status("Test: connecting to $host:$port")
+        val car = track(Socket().apply { tcpNoDelay = true })
+        car.connect(InetSocketAddress(host, port), 5_000)
+        return headUnitServer() to car
+    }
+
+    /** Connects to Android Auto's head unit server, waiting for it; exactly once per session. */
+    private fun headUnitServer(): Socket {
         status("Waiting for Android Auto head unit server")
-        // Last step and exactly once: each accepted connection consumes the server's single session
         while (true) {
             try {
-                return track(Socket(InetAddress.getLoopbackAddress(), 5277).apply { tcpNoDelay = true }) to car
+                return track(Socket(InetAddress.getLoopbackAddress(), 5277).apply { tcpNoDelay = true })
             } catch (_: ConnectException) {
                 if (stop.await(1, TimeUnit.SECONDS)) throw IOException("Stopped")
             }

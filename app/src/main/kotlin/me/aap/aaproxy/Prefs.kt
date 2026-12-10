@@ -31,6 +31,11 @@ class Prefs(
     var carAddress: String?
         get() = sp.getString("carAddress", null)
         set(v) = sp.edit { putString("carAddress", v) }
+
+    // host:port of the test head unit (Diagnostics); used only by "Start test session"
+    var testHeadUnit: String
+        get() = sp.getString("testHeadUnit", null) ?: "127.0.0.1:5000"
+        set(v) = sp.edit { putString("testHeadUnit", v) }
     var dpi: Int
         get() = sp.getInt("dpi", 0)
         set(v) = sp.edit { putInt("dpi", v) }
