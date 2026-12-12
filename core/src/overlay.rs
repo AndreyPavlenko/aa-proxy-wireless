@@ -331,13 +331,16 @@ impl Overlay {
                     .find(|s| patch::main_video(&s.media_sink_service))
                 {
                     self.video = u8::try_from(s.id()).ok();
-                    let fps60 = Some(VideoFrameRateType::VIDEO_FPS_60.into());
                     self.configs = s
                         .media_sink_service
                         .video_configs
                         .iter()
                         .map(|c| {
-                            let fps = if c.frame_rate == fps60 { 60 } else { 30 };
+                            // frame_rate() maps an omitted or unknown value to the proto2 default, VIDEO_FPS_60
+                            let fps = match c.frame_rate() {
+                                VideoFrameRateType::VIDEO_FPS_60 => 60,
+                                VideoFrameRateType::VIDEO_FPS_30 => 30,
+                            };
                             let (wm, hm) = (c.width_margin() as i32, c.height_margin() as i32);
                             (fps, wm, hm, c.density() as i32)
                         })
@@ -1377,5 +1380,24 @@ mod tests {
         t.poll(5);
         assert_eq!(t.toggles(), 3);
         t.settle(0);
+    }
+
+    /// A video config without frame_rate is 60 fps (proto2: the enum's first value), not 30.
+    #[test]
+    fn omitted_frame_rate_is_60() {
+        let mut ov = Overlay::new(None);
+        let mut sdr = ServiceDiscoveryResponse::new();
+        let mut s = Service::new();
+        s.set_id(CH.into());
+        let sink = s.media_sink_service.mut_or_insert_default();
+        sink.set_display_type(DisplayType::DISPLAY_TYPE_MAIN);
+        sink.video_configs.push(VideoConfiguration::new());
+        let mut c = VideoConfiguration::new();
+        c.set_frame_rate(VideoFrameRateType::VIDEO_FPS_30);
+        sink.video_configs.push(c);
+        sdr.services.push(s);
+        ov.car(0, &mut encode(SDR, &sdr));
+        let fps: Vec<i32> = ov.configs.iter().map(|c| c.0).collect();
+        assert_eq!(fps, [60, 30]);
     }
 }
