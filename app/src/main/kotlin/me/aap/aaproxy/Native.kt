@@ -6,6 +6,7 @@ object Native {
     const val FLAG_NO_TAP_RESTRICTION = 1
     const val FLAG_VIDEO_IN_MOTION = 2
     const val FLAG_DEVELOPER_MODE = 4
+    const val FLAG_LEAVE_TO_MAP = 8
     const val OUT_KEY = 1
     const val OUT_CONFIG = 2
     const val OUT_FAILED = 4
