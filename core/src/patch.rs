@@ -46,8 +46,10 @@ impl Opts {
 pub struct Patcher {
     opts: Opts,
     sensor: Option<u8>,
-    /// The car's input channel, once the Navigation key is declared on it ([`FLAG_LEAVE_TO_MAP`]).
+    /// The input channel of the car's main display, to press the Navigation key on ([`FLAG_LEAVE_TO_MAP`]).
     input: Option<u8>,
+    /// The proxy added the Navigation key to that channel (the car did not declare it).
+    nav_key_added: bool,
 }
 
 impl Patcher {
@@ -56,12 +58,19 @@ impl Patcher {
             opts,
             sensor: None,
             input: None,
+            nav_key_added: false,
         }
     }
 
     /// The input channel to press the Navigation key on when the car vanishes; None unless declared.
     pub fn input(&self) -> Option<u8> {
         self.input
+    }
+
+    /// The input channel the proxy added the Navigation key to: the phone's key binding request on it must not ask the car
+    /// for that key.
+    pub fn added_nav_key(&self) -> Option<u8> {
+        self.input.filter(|_| self.nav_key_added)
     }
 
     /// True if car->phone messages on `channel` may be patched, so the relay must deliver them reassembled.
@@ -90,12 +99,18 @@ impl Patcher {
         let id = u16::from_be_bytes(id);
         match channel {
             0 if id == MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16 => {
-                let (opts, sensor, input) = (self.opts, &mut self.sensor, &mut self.input);
+                let (opts, sensor, input, added_key) = (
+                    self.opts,
+                    &mut self.sensor,
+                    &mut self.input,
+                    &mut self.nav_key_added,
+                );
                 apply(msg, |sdr: &mut ServiceDiscoveryResponse| {
                     let mut changed = patch_sdr(opts, sensor, sdr);
                     if opts.leave_to_map {
                         let (ch, added) = declare_nav_key(sdr);
                         *input = ch;
+                        *added_key = added;
                         changed |= added;
                     }
                     changed
@@ -245,28 +260,39 @@ fn service_kind(s: &Service) -> String {
     kind.into()
 }
 
-/// Adds KEYCODE_NAVIGATION to the car's input service if missing (a key the car simply never sends), so Android Auto
-/// accepts it from the proxy. Returns the input channel (None without an input service) and whether the SDR changed.
+/// Adds KEYCODE_NAVIGATION to the input service of the car's main display if missing (a key the car simply never sends),
+/// so Android Auto accepts it from the proxy. Returns that input channel (None without one) and whether the SDR changed.
 fn declare_nav_key(sdr: &mut ServiceDiscoveryResponse) -> (Option<u8>, bool) {
+    // A car may declare an input service per display: the main display's has no display_id
+    let input = |s: &Service, main: bool| {
+        s.input_source_service
+            .as_ref()
+            .is_some_and(|i| !main || i.display_id() == 0)
+    };
     let Some(s) = sdr
         .services
-        .iter_mut()
-        .find(|s| s.input_source_service.is_some())
+        .iter()
+        .position(|s| input(s, true))
+        .or_else(|| sdr.services.iter().position(|s| input(s, false)))
+        .map(|i| &mut sdr.services[i])
     else {
         return (None, false);
     };
-    let ch = u8::try_from(s.id()).ok();
+    // Not a channel the relay can address: leave the car's declaration alone
+    let Ok(ch) = u8::try_from(s.id()) else {
+        return (None, false);
+    };
     let keys = &mut s
         .input_source_service
         .mut_or_insert_default()
         .keycodes_supported;
     let nav = KeyCode::KEYCODE_NAVIGATION as i32;
     if keys.contains(&nav) {
-        return (ch, false);
+        return (Some(ch), false);
     }
     keys.push(nav);
-    info!("patch: Navigation key declared on input channel {ch:?}");
-    (ch, true)
+    info!("patch: Navigation key declared on input channel {ch}");
+    (Some(ch), true)
 }
 
 /// The car's main video sink.
@@ -532,6 +558,35 @@ mod tests {
             .input_source_service
             .keycodes_supported;
         assert_eq!(keys, &[KeyCode::KEYCODE_NAVIGATION as i32]);
+    }
+
+    /// With an input service per display the key goes to the main display's; a channel the relay cannot address is skipped.
+    #[test]
+    fn nav_key_on_the_main_display() {
+        let mut r: ServiceDiscoveryResponse = parse(&sdr());
+        for (id, display) in [(7, Some(1)), (8, None)] {
+            let mut s = Service::new();
+            s.set_id(id);
+            let i = s.input_source_service.mut_or_insert_default();
+            if let Some(d) = display {
+                i.set_display_id(d);
+            }
+            r.services.push(s);
+        }
+        assert_eq!(declare_nav_key(&mut r), (Some(8), true));
+        let mut r: ServiceDiscoveryResponse = parse(&sdr());
+        let mut s = Service::new();
+        s.set_id(300);
+        s.input_source_service.mut_or_insert_default();
+        r.services.push(s);
+        assert_eq!(declare_nav_key(&mut r), (None, false));
+        assert!(r
+            .services
+            .last()
+            .unwrap()
+            .input_source_service
+            .keycodes_supported
+            .is_empty());
     }
 
     #[test]

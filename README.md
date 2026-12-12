@@ -19,7 +19,7 @@ An Android port of [aa-proxy-rs](https://github.com/aa-proxy/aa-proxy-rs). Many 
 - **No tap restriction** — hides vehicle speed from Android Auto so tap and scroll limits are not triggered while driving.
 - **Video in motion** — hides vehicle motion sensors from Android Auto so video can play while driving. *Warning: watching video while driving is dangerous and may be illegal; the driver is solely responsible.*
 - **Developer mode** — enables Android Auto testing and development capabilities.
-- **Return to the map when the car turns off** — when the car disappears mid-session, the proxy presses Navigation for it and ends the session cleanly, so a session that ends on a full-screen app (e.g. Fermata) does not make the next connection fail. On by default.
+- **Return to the map when the car turns off** — when the car disappears mid-session, the proxy presses Navigation for it before ending the session, so a session that ends on a full-screen app (e.g. Fermata) does not make the next connection fail. To allow this, the proxy tells Android Auto that the car has a Navigation key (and keeps that key out of what Android Auto asks of the car). On by default. Whether this is on or not, when the car disappears without saying goodbye, the proxy says goodbye to Android Auto in its name.
 - **On-screen notifications API** — allows other apps to draw overlay bitmaps on the car screen.
 - **Automatic updates** — optional daily check against GitHub Releases.
 
