@@ -263,19 +263,13 @@ fn service_kind(s: &Service) -> String {
 /// Adds KEYCODE_NAVIGATION to the input service of the car's main display if missing (a key the car simply never sends),
 /// so Android Auto accepts it from the proxy. Returns that input channel (None without one) and whether the SDR changed.
 fn declare_nav_key(sdr: &mut ServiceDiscoveryResponse) -> (Option<u8>, bool) {
-    // A car may declare an input service per display: the main display's has no display_id
-    let input = |s: &Service, main: bool| {
+    // A car may declare an input service per display: the main display's has display_id 0 or none. Without one, no key:
+    // pressing it on another display would not do
+    let Some(s) = sdr.services.iter_mut().find(|s| {
         s.input_source_service
             .as_ref()
-            .is_some_and(|i| !main || i.display_id() == 0)
-    };
-    let Some(s) = sdr
-        .services
-        .iter()
-        .position(|s| input(s, true))
-        .or_else(|| sdr.services.iter().position(|s| input(s, false)))
-        .map(|i| &mut sdr.services[i])
-    else {
+            .is_some_and(|i| i.display_id() == 0)
+    }) else {
         return (None, false);
     };
     // Not a channel the relay can address: leave the car's declaration alone
@@ -560,7 +554,8 @@ mod tests {
         assert_eq!(keys, &[KeyCode::KEYCODE_NAVIGATION as i32]);
     }
 
-    /// With an input service per display the key goes to the main display's; a channel the relay cannot address is skipped.
+    /// With an input service per display the key goes to the main display's (none without one); a channel the relay cannot
+    /// address is skipped.
     #[test]
     fn nav_key_on_the_main_display() {
         let mut r: ServiceDiscoveryResponse = parse(&sdr());
@@ -574,6 +569,15 @@ mod tests {
             r.services.push(s);
         }
         assert_eq!(declare_nav_key(&mut r), (Some(8), true));
+        // Only another display's input service: none
+        let mut r: ServiceDiscoveryResponse = parse(&sdr());
+        let mut s = Service::new();
+        s.set_id(7);
+        s.input_source_service
+            .mut_or_insert_default()
+            .set_display_id(1);
+        r.services.push(s);
+        assert_eq!(declare_nav_key(&mut r), (None, false));
         let mut r: ServiceDiscoveryResponse = parse(&sdr());
         let mut s = Service::new();
         s.set_id(300);
