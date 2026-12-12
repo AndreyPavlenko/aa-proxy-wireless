@@ -336,7 +336,7 @@ impl Overlay {
                         .video_configs
                         .iter()
                         .map(|c| {
-                            // An omitted frame_rate means the enum's first value, VIDEO_FPS_60
+                            // frame_rate() maps an omitted or unknown value to the proto2 default, VIDEO_FPS_60
                             let fps = match c.frame_rate() {
                                 VideoFrameRateType::VIDEO_FPS_60 => 60,
                                 VideoFrameRateType::VIDEO_FPS_30 => 30,
