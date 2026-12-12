@@ -8,20 +8,20 @@
 		android:translateX="-26"
 		android:translateY="-26">
 		<path
-			android:pathData="@string/icon_wave_outer"
+			android:pathData="M42.41,34.77 A17,17 0 0,1 65.59,34.77"
 			android:strokeColor="#FFFFFF"
 			android:strokeWidth="3.8"
 			android:strokeLineCap="round" />
 		<path
-			android:pathData="@string/icon_wave_inner"
+			android:pathData="M46.91,39.59 A10.4,10.4 0 0,1 61.09,39.59"
 			android:strokeColor="#FFFFFF"
 			android:strokeWidth="3.8"
 			android:strokeLineCap="round" />
 		<path
-			android:pathData="@string/icon_delta"
+			android:pathData="M52.3,44.4 Q54,41.6 55.7,44.4 L72.2,69.7 Q73.7,72 71.1,71 L55.6,64.1 Q54,63.4 52.4,64.1 L36.9,71 Q34.3,72 35.8,69.7 Z"
 			android:fillColor="#FFFFFF" />
 		<path
-			android:pathData="@string/icon_echo"
+			android:pathData="M38.8,77.4 L54,70.6 L69.2,77.4"
 			android:strokeColor="#FFFFFF"
 			android:strokeWidth="4.8"
 			android:strokeLineCap="round"
