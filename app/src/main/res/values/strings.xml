@@ -38,6 +38,8 @@
 	<string name="video_desc">Hides the car\'s motion sensors from Android Auto, so video can play on the car screen while driving. This is a safety risk: watching video while driving is dangerous and may be illegal. The driver is solely responsible.</string>
 	<string name="dev">Developer mode</string>
 	<string name="dev_desc">Enables the Android Auto capabilities for testing and development.</string>
+	<string name="leave_to_map">Return to the map when the car turns off</string>
+	<string name="leave_to_map_desc">When the car disappears mid-session, the proxy presses the car\'s Navigation key before ending the session. If a session ends while a full-screen app (such as Fermata) is on the car screen, Android Auto fails the next connection, which then succeeds only on the second attempt. For this the proxy tells Android Auto that the car has a Navigation key.</string>
 	<string name="changes_hint">Changes take effect the next time the proxy connects to the car.</string>
 
 	<string name="test_hu">Test head unit (host:port)</string>
