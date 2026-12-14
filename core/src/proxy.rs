@@ -434,6 +434,7 @@ pub async fn run(
         diag,
     };
     let mut ov = Overlay::new(codec);
+    ov.set_keep_screen(opts.keep_screen);
     let mut plain = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {

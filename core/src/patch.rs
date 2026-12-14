@@ -12,6 +12,9 @@ use protobuf::Message;
 pub const FLAG_NO_TAP_RESTRICTION: i32 = 1;
 pub const FLAG_VIDEO_IN_MOTION: i32 = 2;
 pub const FLAG_DEVELOPER_MODE: i32 = 4;
+/// While the car shows its own screen (reverse camera), keep it from the phone: Android Auto then keeps its displays on and
+/// a full-screen app (Fermata) plays on, as behind another Android Auto app ([`crate::overlay`]).
+pub const FLAG_KEEP_SCREEN: i32 = 16;
 
 const DHU_MAKE: &str = "Google";
 const DHU_MODEL: &str = "Desktop Head Unit";
@@ -23,6 +26,8 @@ pub struct Opts {
     pub no_tap_restriction: bool,
     pub video_in_motion: bool,
     pub developer_mode: bool,
+    /// Keep the screen from the phone while the car shows its own ([`FLAG_KEEP_SCREEN`]).
+    pub keep_screen: bool,
 }
 
 impl Opts {
@@ -33,6 +38,7 @@ impl Opts {
             no_tap_restriction: flags & FLAG_NO_TAP_RESTRICTION != 0,
             video_in_motion: flags & FLAG_VIDEO_IN_MOTION != 0,
             developer_mode: flags & FLAG_DEVELOPER_MODE != 0,
+            keep_screen: flags & FLAG_KEEP_SCREEN != 0,
         }
     }
 }
@@ -453,9 +459,11 @@ mod tests {
                 dpi: 160,
                 no_tap_restriction: true,
                 video_in_motion: true,
-                developer_mode: true
+                developer_mode: true,
+                ..Default::default()
             }
         );
+        assert!(Opts::from_flags(0, FLAG_KEEP_SCREEN).keep_screen);
     }
 
     #[test]

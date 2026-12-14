@@ -19,6 +19,7 @@ An Android port of [aa-proxy-rs](https://github.com/aa-proxy/aa-proxy-rs). Many 
 - **No tap restriction** — hides vehicle speed from Android Auto so tap and scroll limits are not triggered while driving.
 - **Video in motion** — hides vehicle motion sensors from Android Auto so video can play while driving. *Warning: watching video while driving is dangerous and may be illegal; the driver is solely responsible.*
 - **Developer mode** — enables Android Auto testing and development capabilities.
+- **Keep playing while the car shows its own screen** — the reverse camera or the car's own menus no longer pause or restart a full-screen app such as Fermata; the picture returns after a short flash of the Android Auto home screen. Off by default.
 - **On-screen notifications API** — allows other apps to draw overlay bitmaps on the car screen.
 - **Automatic updates** — optional daily check against GitHub Releases.
 
