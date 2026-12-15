@@ -219,6 +219,7 @@ class MainActivity : ComponentActivity() {
                     Toggle(stringResource(R.string.no_tap), stringResource(R.string.no_tap_desc), prefs::noTapRestriction)
                     Toggle(stringResource(R.string.video), stringResource(R.string.video_desc), prefs::videoInMotion)
                     Toggle(stringResource(R.string.dev), stringResource(R.string.dev_desc), prefs::developerMode)
+                    Toggle(stringResource(R.string.leave_to_map), stringResource(R.string.leave_to_map_desc), prefs::leaveToMap)
                     Hint(stringResource(R.string.changes_hint))
                 }
 
