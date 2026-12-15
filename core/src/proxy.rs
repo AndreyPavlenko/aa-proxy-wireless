@@ -306,6 +306,63 @@ fn unbind_nav_key(msg: &mut Vec<u8>) -> bool {
     true
 }
 
+/// The phone's key binding requests on the input channel whose Navigation key the proxy declared: a request split into
+/// frames is collected whole, so that the key can be taken out of it.
+#[derive(Default)]
+struct Unbind {
+    ch: Option<u8>,
+    /// FIRST frame flags and the request so far.
+    asm: Option<(u8, Vec<u8>)>,
+}
+
+/// What becomes of a phone frame on the input channel.
+enum Bind {
+    /// Relayed as is.
+    Relay,
+    /// Part of a key binding request being collected.
+    Held,
+    /// The whole request, without the key, and its FIRST frame flags.
+    Whole(u8, Vec<u8>),
+}
+
+impl Unbind {
+    fn frame(&mut self, h: Header, plain: &[u8]) -> Result<Bind> {
+        if self.ch != Some(h.ch) {
+            return Ok(Bind::Relay);
+        }
+        if h.flags & FIRST != 0 {
+            if self.asm.is_some() {
+                return Err(format!(
+                    "channel {}: new message before the previous one ended",
+                    h.ch
+                )
+                .into());
+            }
+            if !plain.starts_with(&(INPUT_MESSAGE_KEY_BINDING_REQUEST as u16).to_be_bytes()) {
+                return Ok(Bind::Relay);
+            }
+            self.asm = Some((h.flags, Vec::new()));
+        }
+        let Some((_, msg)) = &mut self.asm else {
+            return Ok(Bind::Relay);
+        };
+        msg.extend_from_slice(plain);
+        if msg.len() > MAX_MSG {
+            return Err(format!("channel {}: message exceeds {MAX_MSG} bytes", h.ch).into());
+        }
+        if h.flags & LAST == 0 {
+            return Ok(Bind::Held);
+        }
+        let Some((flags, mut msg)) = self.asm.take() else {
+            return Ok(Bind::Held);
+        };
+        if unbind_nav_key(&mut msg) {
+            info!("input: Navigation kept out of the key bindings asked of the car");
+        }
+        Ok(Bind::Whole(flags, msg))
+    }
+}
+
 /// Appends the plaintext of a frame payload to `out`.
 fn open(tls: &mut Connection, flags: u8, payload: &[u8], out: &mut Vec<u8>) -> Result<()> {
     if flags & ENCRYPTED != 0 {
@@ -382,8 +439,8 @@ fn pump(
     dst: &mut Side,
     mut rw: Option<&mut Rewriter>,
     ov: &mut Overlay,
-    // Phone side: the input channel whose key binding request must not ask the car for the Navigation key
-    unbind: Option<u8>,
+    // Phone side: key binding requests that must not ask the car for the Navigation key
+    mut unbind: Option<&mut Unbind>,
     plain: &mut Vec<u8>,
     diag: bool,
 ) -> Result<bool> {
@@ -463,13 +520,27 @@ fn pump(
                                 src.bye = Some(id);
                             }
                         }
-                        if unbind == Some(h.ch)
-                            && h.flags & (FIRST | LAST) == FIRST | LAST
-                            && unbind_nav_key(plain)
-                        {
-                            info!(
-                                "input: Navigation kept out of the key bindings asked of the car"
-                            );
+                        let bind = match unbind.as_deref_mut() {
+                            Some(u) => u.frame(h, plain)?,
+                            None => Bind::Relay,
+                        };
+                        if let Bind::Whole(flags, msg) = &bind {
+                            let base = flags & !MASK;
+                            for (kind, range) in frame::fragments(msg.len()) {
+                                let total = msg.len() as u32;
+                                put(
+                                    &mut dst.tls,
+                                    &mut dst.out,
+                                    h.ch,
+                                    base | kind,
+                                    total,
+                                    &msg[range],
+                                )?;
+                            }
+                        }
+                        if !matches!(bind, Bind::Relay) {
+                            pos += h.hlen + h.len;
+                            continue;
                         }
                     }
                     // Only the car side has a rewriter; the overlay sees both directions.
@@ -519,6 +590,7 @@ pub async fn run(
     let mut ov = Overlay::new(codec);
     ov.set_keep_screen(opts.keep_screen);
     let mut plain = Vec::new();
+    let mut unbind = Unbind::default();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     // The car's own messages failed (protocol, TLS): it is not just gone
     let mut car_failed = false;
@@ -576,9 +648,15 @@ pub async fn run(
                     car_failed = true;
                     format!("car: {e}")
                 })?;
-                let unbind = rw.patcher.added_nav_key();
+                unbind.ch = rw.patcher.added_nav_key();
                 let p = pump(
-                    &mut phone, &mut car, None, &mut ov, unbind, &mut plain, diag,
+                    &mut phone,
+                    &mut car,
+                    None,
+                    &mut ov,
+                    Some(&mut unbind),
+                    &mut plain,
+                    diag,
                 )
                 .map_err(|e| {
                     // A failed phone side (e.g. its TLS) gets nothing more, not even a goodbye
@@ -624,25 +702,24 @@ pub async fn run(
             Ok(()) => "car disconnected".to_owned(),
             Err(e) => e.to_string(),
         };
+        let mut gone = Gone {
+            phone: &mut phone,
+            ov: &mut ov,
+            plain: &mut plain,
+        };
         if what == Farewell::Answer {
-            answer_goodbye(&mut phone, &cause).await;
+            answer_goodbye(&mut gone, &cause).await;
         } else {
             let ended = match rw.patcher.input() {
-                Some(ch) => leave_to_map(&mut phone, &mut plain, ch, &cause).await,
+                Some(ch) => leave_to_map(&mut gone, ch, &cause).await,
                 None => false,
             };
-            // The phone may have said goodbye during the map window
-            if !ended && !phone.closed {
-                if phone.bye == Some(BYE_REQUEST) {
-                    let finish = async {
-                        phone.drain().await?;
-                        until_eof(&mut phone).await
-                    };
-                    if let Ok(Err(e)) = tokio::time::timeout(BYE_WAIT, finish).await {
-                        debug!("phone: final goodbye flush: {e}");
-                    }
-                } else if phone.bye.is_none() {
-                    say_goodbye(&mut phone, &mut plain, &cause).await;
+            if !ended && !gone.phone.closed {
+                match gone.phone.bye {
+                    None => say_goodbye(&mut gone, &cause).await,
+                    // The phone said goodbye during the map window: its answer may still be on the way
+                    Some(BYE_REQUEST) => finish_answer(&mut gone, &cause).await,
+                    Some(_) => {}
                 }
             }
         }
@@ -682,27 +759,37 @@ fn farewell(
     }
 }
 
+/// What the proxy works with when it ends the session for the phone in the name of a vanished car.
+struct Gone<'a> {
+    phone: &'a mut Side,
+    /// Accounts for the phone's video: the phone sends no more while acks are owed.
+    ov: &'a mut Overlay,
+    plain: &'a mut Vec<u8>,
+}
+
 /// Presses the car's Navigation key for the phone and gives Android Auto [`MAP_WAIT`] to switch to the map, so the session
 /// does not end on a full-screen app's display (Fermata's companion): ending on one crashes the next session. True if the
 /// phone ended the session itself meanwhile (no goodbye needed).
-async fn leave_to_map(phone: &mut Side, plain: &mut Vec<u8>, ch: u8, cause: &str) -> bool {
+async fn leave_to_map(g: &mut Gone<'_>, ch: u8, cause: &str) -> bool {
     let mut pressed = false;
     let press = async {
+        // The video the car never acked: the phone would stop sending it, and Android Auto may not switch to the map
+        settle(g)?;
         let ts = now_us();
         for down in [true, false] {
             put(
-                &mut phone.tls,
-                &mut phone.out,
+                &mut g.phone.tls,
+                &mut g.phone.out,
                 ch,
                 ENCRYPTED | FIRST | LAST,
                 0,
                 &nav_key(down, ts)?,
             )?;
         }
-        phone.drain().await?;
+        g.phone.drain().await?;
         pressed = true;
         // Keep reading meanwhile, so the phone's video does not stall on a full socket
-        read_until_bye(phone, plain).await
+        read_until_bye(g).await
     };
     let r = tokio::time::timeout(MAP_WAIT, press).await;
     let key = if pressed {
@@ -758,54 +845,78 @@ fn bye_response() -> Result<Vec<u8>> {
     Ok(msg)
 }
 
-/// Reads and drops the phone's frames until it says goodbye (Some: its BYEBYE id; a request is answered in the car's name)
-/// or disconnects (None), for as long as the caller waits. Every frame is decrypted: TLS records must be read in order.
-/// A failure closes the phone side.
-async fn read_until_bye(phone: &mut Side, plain: &mut Vec<u8>) -> Result<Option<u16>> {
+/// Queues for the phone, in the vanished car's name, the acks its video is owed.
+fn settle(g: &mut Gone<'_>) -> Result<()> {
+    let (Some(ch), Some(ack)) = (g.ov.video, g.ov.settle()) else {
+        return Ok(());
+    };
+    put(
+        &mut g.phone.tls,
+        &mut g.phone.out,
+        ch,
+        ENCRYPTED | FIRST | LAST,
+        0,
+        &ack,
+    )
+}
+
+/// Reads and drops the phone's frames, acking its video, until it says goodbye (Some: its BYEBYE id; a request is answered
+/// in the car's name) or disconnects (None), for as long as the caller waits. Every frame is decrypted: TLS records must be
+/// read in order. A failure closes the phone side.
+async fn read_until_bye(g: &mut Gone<'_>) -> Result<Option<u16>> {
     let r = async {
         loop {
             let mut pos = 0;
             let mut bye = None;
-            while let Some(h) = frame::parse(&phone.inb[pos..]) {
-                let payload = &phone.inb[pos + h.hlen..pos + h.hlen + h.len];
-                plain.clear();
-                open(&mut phone.tls, h.flags, payload, plain)?;
+            while let Some(h) = frame::parse(&g.phone.inb[pos..]) {
+                let payload = &g.phone.inb[pos + h.hlen..pos + h.hlen + h.len];
+                g.plain.clear();
+                open(&mut g.phone.tls, h.flags, payload, g.plain)?;
                 pos += h.hlen + h.len;
+                g.ov.discard(h, g.plain);
                 if h.ch == 0 && h.flags & FIRST != 0 {
-                    bye = bye_id(plain);
+                    bye = bye_id(g.plain);
                     if bye.is_some() {
                         break;
                     }
                 }
             }
-            phone.inb.drain(..pos);
+            g.phone.inb.drain(..pos);
+            settle(g)?;
             if let Some(id) = bye {
-                // Known even if the caller's time runs out while answering
-                phone.bye = Some(id);
+                // Known even if the caller's time runs out while answering: the answer is queued, see `finish_answer`
+                g.phone.bye = Some(id);
                 if id == BYE_REQUEST {
-                    let msg = bye_response()?;
                     put(
-                        &mut phone.tls,
-                        &mut phone.out,
+                        &mut g.phone.tls,
+                        &mut g.phone.out,
                         0,
                         ENCRYPTED | FIRST | LAST,
                         0,
-                        &msg,
+                        &bye_response()?,
                     )?;
-                    phone.drain().await?;
-                    until_eof(phone).await?;
+                    g.phone.drain().await?;
+                    until_eof(g.phone).await?;
                 }
                 return Ok(Some(id));
             }
-            phone.sock.readable().await?;
-            if !phone.read()? {
+            g.phone.flush()?;
+            tokio::select! {
+                r = g.phone.sock.readable() => r?,
+                // The acks must get out even while the phone sends nothing
+                r = g.phone.sock.writable(), if g.phone.pending() > 0 => {
+                    r?;
+                    continue;
+                }
+            }
+            if !g.phone.read()? {
                 return Ok(None);
             }
         }
     }
     .await;
     if r.is_err() {
-        phone.closed = true;
+        g.phone.closed = true;
     }
     r
 }
@@ -823,8 +934,8 @@ async fn until_eof(phone: &mut Side) -> Result<()> {
 }
 
 /// Sends the phone a BYEBYE_REQUEST and waits up to [`BYE_WAIT`] for its response; best effort.
-async fn say_goodbye(phone: &mut Side, plain: &mut Vec<u8>, cause: &str) {
-    match tokio::time::timeout(BYE_WAIT, goodbye_and_wait(phone, plain)).await {
+async fn say_goodbye(g: &mut Gone<'_>, cause: &str) {
+    match tokio::time::timeout(BYE_WAIT, goodbye_and_wait(g)).await {
         Ok(Ok(Some(BYE_RESPONSE))) => {
             info!("car gone ({cause}): said goodbye to the phone, it answered")
         }
@@ -833,6 +944,10 @@ async fn say_goodbye(phone: &mut Side, plain: &mut Vec<u8>, cause: &str) {
         }
         Ok(Ok(None)) => info!("car gone ({cause}): said goodbye to the phone, it disconnected"),
         Ok(Err(e)) => info!("car gone ({cause}): goodbye to the phone failed: {e}"),
+        // The phone's own goodbye came last: its answer may still be on the way
+        Err(_) if g.phone.bye == Some(BYE_REQUEST) && !g.phone.closed => {
+            finish_answer(g, cause).await
+        }
         Err(_) => info!(
             "car gone ({cause}): said goodbye to the phone, no answer in {}s",
             BYE_WAIT.as_secs()
@@ -841,43 +956,55 @@ async fn say_goodbye(phone: &mut Side, plain: &mut Vec<u8>, cause: &str) {
 }
 
 /// The goodbye, then [`read_until_bye`] for the phone's answer.
-async fn goodbye_and_wait(phone: &mut Side, plain: &mut Vec<u8>) -> Result<Option<u16>> {
+async fn goodbye_and_wait(g: &mut Gone<'_>) -> Result<Option<u16>> {
+    settle(g)?;
     let mut req = ByeByeRequest::new();
     req.set_reason(ByeByeReason::USER_SELECTION);
     let mut msg = BYE_REQUEST.to_be_bytes().to_vec();
     req.write_to_vec(&mut msg)?;
     put(
-        &mut phone.tls,
-        &mut phone.out,
+        &mut g.phone.tls,
+        &mut g.phone.out,
         0,
         ENCRYPTED | FIRST | LAST,
         0,
         &msg,
     )?;
-    phone.drain().await?;
-    read_until_bye(phone, plain).await
+    g.phone.drain().await?;
+    read_until_bye(g).await
 }
 
 /// Answers the phone's own goodbye in the name of a car that can no longer do it.
-async fn answer_goodbye(phone: &mut Side, cause: &str) {
-    let answer = async {
-        let msg = bye_response()?;
+async fn answer_goodbye(g: &mut Gone<'_>, cause: &str) {
+    let queued = bye_response().and_then(|msg| {
         put(
-            &mut phone.tls,
-            &mut phone.out,
+            &mut g.phone.tls,
+            &mut g.phone.out,
             0,
             ENCRYPTED | FIRST | LAST,
             0,
             &msg,
-        )?;
-        phone.drain().await?;
-        until_eof(phone).await
+        )
+    });
+    match queued {
+        Ok(()) => finish_answer(g, cause).await,
+        Err(e) => info!("car gone ({cause}): answering the phone's goodbye failed: {e}"),
+    }
+}
+
+/// Delivers the queued answer to the phone's goodbye and waits for it to close, up to [`BYE_WAIT`].
+async fn finish_answer(g: &mut Gone<'_>, cause: &str) {
+    let finish = async {
+        g.phone.drain().await?;
+        until_eof(g.phone).await
     };
-    match tokio::time::timeout(BYE_WAIT, answer).await {
+    match tokio::time::timeout(BYE_WAIT, finish).await {
         Ok(Ok(())) => info!("car gone ({cause}): answered the phone's goodbye"),
         Ok(Err(e)) => info!("car gone ({cause}): answering the phone's goodbye failed: {e}"),
-        // Sent; the phone did not close within the time
-        Err(_) => info!("car gone ({cause}): answered the phone's goodbye"),
+        Err(_) => info!(
+            "car gone ({cause}): answered the phone's goodbye, it did not close in {}s",
+            BYE_WAIT.as_secs()
+        ),
     }
 }
 
@@ -1146,12 +1273,15 @@ mod tests {
     /// vanished car first presses it, then, after the map window, says goodbye.
     #[test]
     fn vanished_car_leaves_to_map() {
-        leaves_to_map(false);
+        leaves_to_map(false, false);
         // A car with its own Navigation key: the key is pressed, the binding request is the phone's as is
-        leaves_to_map(true);
+        leaves_to_map(true, false);
+        // A binding request in two frames is collected, so that the key is kept out of it all the same
+        leaves_to_map(false, true);
+        leaves_to_map(true, true);
     }
 
-    fn leaves_to_map(car_has_nav: bool) {
+    fn leaves_to_map(car_has_nav: bool, split: bool) {
         let nav = KeyCode::KEYCODE_NAVIGATION as i32;
         let home = KeyCode::KEYCODE_HOME as i32;
         let mut sdr = ServiceDiscoveryResponse::new();
@@ -1186,7 +1316,12 @@ mod tests {
                 got.services[0].input_source_service.keycodes_supported,
                 [home, nav]
             );
-            p.send(3, ENCRYPTED | FIRST | LAST, 0, &bound);
+            if split {
+                p.send(3, ENCRYPTED | FIRST, bound.len() as u32, &bound[..3]);
+                p.send(3, ENCRYPTED | LAST, 0, &bound[3..]);
+            } else {
+                p.send(3, ENCRYPTED | FIRST | LAST, 0, &bound);
+            }
             p.send(3, ENCRYPTED | FIRST | LAST, 0, b"\x00\x0bpong");
             // The car is gone: Navigation pressed and released on its input channel ...
             let mut ts = Vec::new();
@@ -1224,7 +1359,13 @@ mod tests {
             } else {
                 vec![home]
             };
-            assert_eq!(c.recv().1, binding(asked));
+            let (h, mut m) = c.recv();
+            if h.flags & LAST == 0 {
+                m.extend_from_slice(&c.recv().1);
+            }
+            assert_eq!(m, binding(asked));
+            // Relayed as the phone sent it when there was nothing to take out, else whole
+            assert_eq!(h.flags & MASK == FIRST, split && car_has_nav);
             assert_eq!(c.recv().1, b"\x00\x0bpong");
         };
         session(
@@ -1233,6 +1374,115 @@ mod tests {
             car,
         )
         .unwrap();
+    }
+
+    /// The phone says goodbye while Android Auto switches to the map and closes only after the map window: it gets the
+    /// answer, and no goodbye of the proxy's after it.
+    #[test]
+    fn phones_goodbye_in_the_map_window() {
+        let nav = KeyCode::KEYCODE_NAVIGATION as i32;
+        let mut sdr = ServiceDiscoveryResponse::new();
+        let mut s = Service::new();
+        s.set_id(3);
+        s.input_source_service
+            .mut_or_insert_default()
+            .keycodes_supported = vec![nav];
+        sdr.services.push(s);
+        let mut sdr_msg = (MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16)
+            .to_be_bytes()
+            .to_vec();
+        sdr.write_to_vec(&mut sdr_msg).unwrap();
+        let phone = |p: &mut Peer| {
+            p.recv();
+            p.send(3, ENCRYPTED | FIRST | LAST, 0, b"\x00\x0bpong");
+            for _ in 0..2 {
+                assert_eq!(id(&p.recv().1), INPUT_MESSAGE_INPUT_REPORT as u16);
+            }
+            p.send(0, ENCRYPTED | FIRST | LAST, 0, &bye_request());
+            let (h, m) = p.recv();
+            assert_eq!((h.ch, id(&m)), (0, BYE_RESPONSE));
+            // Past the map window, well within the answer's
+            thread::sleep(MAP_WAIT + BYE_WAIT / 4);
+            // The proxy is still there, waiting for the phone to close
+            p.sock.set_nonblocking(true).unwrap();
+            assert_eq!(
+                p.sock.read(&mut [0u8; 1]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        };
+        let car = move |c: &mut Peer| {
+            c.send(0, ENCRYPTED | FIRST | LAST, 0, &sdr_msg);
+            assert_eq!(c.recv().1, b"\x00\x0bpong");
+        };
+        session(
+            Opts::from_flags(0, crate::patch::FLAG_LEAVE_TO_MAP),
+            phone,
+            car,
+        )
+        .unwrap();
+    }
+
+    /// The video the vanished car never acked, and the video the phone sends after, are acked in its name: the phone
+    /// stops sending video while acks are owed.
+    #[test]
+    fn vanished_car_acks_video() {
+        use crate::protos::MediaMessageId::{
+            MEDIA_MESSAGE_ACK, MEDIA_MESSAGE_DATA, MEDIA_MESSAGE_START,
+        };
+        use crate::protos::{Ack, DisplayType, Start, VideoConfiguration};
+        const SESSION: i32 = 7;
+        let mut sdr = ServiceDiscoveryResponse::new();
+        let mut s = Service::new();
+        s.set_id(5);
+        let sink = s.media_sink_service.mut_or_insert_default();
+        sink.set_display_type(DisplayType::DISPLAY_TYPE_MAIN);
+        sink.video_configs.push(VideoConfiguration::new());
+        sdr.services.push(s);
+        let mut sdr_msg = (MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16)
+            .to_be_bytes()
+            .to_vec();
+        sdr.write_to_vec(&mut sdr_msg).unwrap();
+        let mut start = (MEDIA_MESSAGE_START as u16).to_be_bytes().to_vec();
+        let mut st = Start::new();
+        st.set_session_id(SESSION);
+        st.set_configuration_index(0);
+        st.write_to_vec(&mut start).unwrap();
+        let mut data = (MEDIA_MESSAGE_DATA as u16).to_be_bytes().to_vec();
+        data.extend_from_slice(&[0; 8]);
+        data.extend_from_slice(b"frame");
+        let ack = |m: &[u8]| {
+            assert_eq!(id(m), MEDIA_MESSAGE_ACK as u16);
+            let a = Ack::parse_from_bytes(&m[2..]).unwrap();
+            (a.session_id(), a.ack())
+        };
+        let (frame, start2) = (data.clone(), start.clone());
+        let phone = move |p: &mut Peer| {
+            p.recv();
+            p.send(5, ENCRYPTED | FIRST | LAST, 0, &start2);
+            // The car gets two video messages and vanishes without acking them
+            p.send(5, ENCRYPTED | FIRST | LAST, 0, &frame);
+            p.send(5, ENCRYPTED | FIRST, frame.len() as u32, &frame[..4]);
+            p.send(5, ENCRYPTED | LAST, 0, &frame[4..]);
+            let (h, m) = p.recv();
+            assert_eq!((h.ch, ack(&m)), (5, (SESSION, 2)));
+            let (h, m) = p.recv();
+            assert_eq!((h.ch, id(&m)), (0, BYE_REQUEST));
+            // Video sent after that is acked too
+            p.send(5, ENCRYPTED | FIRST | LAST, 0, &frame);
+            let (h, m) = p.recv();
+            assert_eq!((h.ch, ack(&m)), (5, (SESSION, 1)));
+            p.send(0, ENCRYPTED | FIRST | LAST, 0, &BYE_RESPONSE.to_be_bytes());
+            expect_eof(p);
+        };
+        let car = move |c: &mut Peer| {
+            c.send(0, ENCRYPTED | FIRST | LAST, 0, &sdr_msg);
+            assert_eq!(c.recv().1, start);
+            assert_eq!(c.recv().1, data);
+            let (_, mut m) = c.recv();
+            m.extend_from_slice(&c.recv().1);
+            assert_eq!(m, data);
+        };
+        session(Opts::default(), phone, car).unwrap();
     }
 
     /// The phone said goodbye and the car vanished without answering: the proxy answers in its name.

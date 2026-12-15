@@ -173,6 +173,8 @@ pub(crate) struct Overlay {
     swallow: u32,
     /// Synthesized acks not yet sent.
     acks: u32,
+    /// Phone video media messages of the current media session not acked to the phone yet.
+    owed: u32,
     /// Current phone video message, if collected rather than forwarded.
     asm: Option<Vec<u8>>,
     /// Current DATA message has an IDR.
@@ -275,6 +277,7 @@ impl Overlay {
             pre: Vec::new(),
             swallow: 0,
             acks: 0,
+            owed: 0,
             asm: None,
             idr: false,
             busy: false,
@@ -327,6 +330,9 @@ impl Overlay {
                 .into());
             }
             let id = plain.first_chunk().map(|b| u16::from_be_bytes(*b));
+            if matches!(id, Some(DATA | CFG)) {
+                self.owed += 1;
+            }
             if self.blind && matches!(id, Some(DATA | CFG)) {
                 let key = id == Some(CFG) || h264::has_idr(plain.get(HDR..).unwrap_or_default());
                 if self.back.is_some() && key {
@@ -482,11 +488,18 @@ impl Overlay {
                     self.focus = f;
                 }
             }
-            ACK if self.video == Some(ch) && self.swallow > 0 => {
+            ACK if self.video == Some(ch) => {
                 if let Ok(mut a) = Ack::parse_from_bytes(&msg[2..]) {
                     let n = a.ack.unwrap_or(1);
                     let k = n.min(self.swallow);
                     self.swallow -= k;
+                    // A late ack of a stopped media session is not for what the current one is owed
+                    if a.session_id() == self.session {
+                        self.owed = self.owed.saturating_sub(n - k);
+                    }
+                    if k == 0 {
+                        return true;
+                    }
                     if n == k {
                         // An ack of 0 stays as is.
                         return n == 0;
@@ -584,10 +597,9 @@ impl Overlay {
         phone: impl FnMut(&[u8]) -> crate::Result<()>,
     ) -> crate::Result<()> {
         if self.acks > 0 {
-            let mut a = Ack::new();
-            a.set_session_id(self.session);
-            a.set_ack(take(&mut self.acks));
-            self.phone.push(encode(ACK, &a));
+            let n = take(&mut self.acks);
+            self.owed = self.owed.saturating_sub(n);
+            self.phone.push(self.ack(n));
         }
         self.phone.iter().map(Vec::as_slice).try_for_each(phone)?;
         self.phone.clear();
@@ -596,6 +608,39 @@ impl Overlay {
             self.car.clear();
         }
         Ok(())
+    }
+
+    fn ack(&self, n: u32) -> Vec<u8> {
+        let mut a = Ack::new();
+        a.set_session_id(self.session);
+        a.set_ack(n);
+        encode(ACK, &a)
+    }
+
+    /// One phone frame after the car is gone, dropped by the caller: its video media messages are owed an ack all the same.
+    pub fn discard(&mut self, h: Header, plain: &[u8]) {
+        if self.video != Some(h.ch) || h.flags & FIRST == 0 {
+            return;
+        }
+        match plain.first_chunk().map(|b| u16::from_be_bytes(*b)) {
+            Some(DATA | CFG) => self.owed += 1,
+            Some(START) if h.flags & LAST != 0 => {
+                if let Ok(s) = Start::parse_from_bytes(&plain[2..]) {
+                    self.session = s.session_id();
+                }
+            }
+            Some(STOP) => self.owed = 0,
+            _ => {}
+        }
+    }
+
+    /// After the car is gone: the ack of every phone video message still owed one, so that the phone, which waits for acks
+    /// before it sends more, keeps its video going.
+    pub fn settle(&mut self) -> Option<Vec<u8>> {
+        // Pending synthesized acks are for messages counted in `owed`.
+        self.acks = 0;
+        let n = take(&mut self.owed);
+        (n > 0 && self.video.is_some()).then(|| self.ack(n))
     }
 
     fn wanted(&self) -> bool {
@@ -688,6 +733,7 @@ impl Overlay {
                 if self.blind {
                     self.due = false;
                 }
+                self.owed = 0;
                 self.halt();
                 self.pass();
             }
@@ -1739,6 +1785,63 @@ mod tests {
             ]
         );
         t.settle(0);
+    }
+
+    /// What the phone is owed once the car is gone: its video messages less the acks it got.
+    #[test]
+    fn settle_acks_what_the_car_did_not() {
+        let mut ov = Overlay::new(None);
+        let mut sdr = ServiceDiscoveryResponse::new();
+        let mut s = Service::new();
+        s.set_id(CH.into());
+        let sink = s.media_sink_service.mut_or_insert_default();
+        sink.set_display_type(DisplayType::DISPLAY_TYPE_MAIN);
+        sink.video_configs.push(VideoConfiguration::new());
+        sdr.services.push(s);
+        assert!(ov.car(0, &mut encode(SDR, &sdr)));
+        let h = |flags| Header {
+            ch: CH,
+            flags,
+            total: 0,
+            hlen: 0,
+            len: 0,
+        };
+        let owed = |ov: &mut Overlay| {
+            ov.settle().map(|m| {
+                assert!(m.starts_with(&ACK.to_be_bytes()));
+                let a = Ack::parse_from_bytes(&m[2..]).unwrap();
+                (a.session_id(), a.ack())
+            })
+        };
+        let mut s = Start::new();
+        s.set_session_id(SESSION);
+        s.set_configuration_index(0);
+        assert!(ov.phone(h(FIRST | LAST), &encode(START, &s)).unwrap());
+        let mut data = DATA.to_be_bytes().to_vec();
+        data.extend_from_slice(&[0; 8]);
+        data.extend_from_slice(b"au");
+        for _ in 0..3 {
+            assert!(ov.phone(h(FIRST | LAST), &data).unwrap());
+        }
+        // A config in two frames is one message
+        let cfg = [&CFG.to_be_bytes()[..], SPS, PPS].concat();
+        // (collected for the car, not relayed frame by frame)
+        assert!(!ov.phone(h(FIRST), &cfg[..4]).unwrap());
+        assert!(!ov.phone(h(LAST), &cfg[4..]).unwrap());
+        let mut a = Ack::new();
+        a.set_session_id(SESSION);
+        a.set_ack(1);
+        assert!(ov.car(CH, &mut encode(ACK, &a)));
+        assert_eq!(owed(&mut ov), Some((SESSION, 3)));
+        assert_eq!(owed(&mut ov), None);
+        // Dropped after the car is gone: owed all the same
+        ov.discard(h(FIRST), &data[..4]);
+        ov.discard(h(LAST), &data[4..]);
+        assert_eq!(owed(&mut ov), Some((SESSION, 1)));
+        // A stopped media session has nothing in flight
+        ov.discard(h(FIRST | LAST), &data);
+        ov.discard(h(FIRST | LAST), &STOP.to_be_bytes());
+        assert_eq!(owed(&mut ov), None);
     }
 
     #[test]
