@@ -464,11 +464,13 @@ impl Overlay {
                             self.back = None;
                             self.due = false;
                             self.focus = f;
-                        } else if self.back.is_none() {
-                            info!("overlay: the car gave the screen back, asking the phone for a key frame");
+                        } else {
                             self.focus = f;
-                            self.back = Some((Ask::Now, false));
-                            self.inbox.wake.notify_one();
+                            if self.back.is_none() {
+                                info!("overlay: the car gave the screen back, asking the phone for a key frame");
+                                self.back = Some((Ask::Now, false));
+                                self.inbox.wake.notify_one();
+                            }
                         }
                         return false;
                     }
