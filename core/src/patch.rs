@@ -15,6 +15,9 @@ pub const FLAG_DEVELOPER_MODE: i32 = 4;
 /// When the car vanishes mid-session, press its Navigation key for the phone before ending the session: Android Auto leaves
 /// a full-screen app (e.g. Fermata's companion display) for the map, so its next session does not crash on that display.
 pub const FLAG_LEAVE_TO_MAP: i32 = 8;
+/// While the car shows its own screen (reverse camera), keep it from the phone: Android Auto then keeps its displays on and
+/// a full-screen app (Fermata) plays on, as behind another Android Auto app ([`crate::overlay`]).
+pub const FLAG_KEEP_SCREEN: i32 = 16;
 
 const DHU_MAKE: &str = "Google";
 const DHU_MODEL: &str = "Desktop Head Unit";
@@ -26,6 +29,8 @@ pub struct Opts {
     pub no_tap_restriction: bool,
     pub video_in_motion: bool,
     pub developer_mode: bool,
+    /// Keep the screen from the phone while the car shows its own ([`FLAG_KEEP_SCREEN`]).
+    pub keep_screen: bool,
     /// Declare the Navigation key, to press it when the car vanishes ([`FLAG_LEAVE_TO_MAP`]).
     pub leave_to_map: bool,
 }
@@ -38,6 +43,7 @@ impl Opts {
             no_tap_restriction: flags & FLAG_NO_TAP_RESTRICTION != 0,
             video_in_motion: flags & FLAG_VIDEO_IN_MOTION != 0,
             developer_mode: flags & FLAG_DEVELOPER_MODE != 0,
+            keep_screen: flags & FLAG_KEEP_SCREEN != 0,
             leave_to_map: flags & FLAG_LEAVE_TO_MAP != 0,
         }
     }
@@ -530,9 +536,10 @@ mod tests {
                 no_tap_restriction: true,
                 video_in_motion: true,
                 developer_mode: true,
-                leave_to_map: false
+                ..Default::default()
             }
         );
+        assert!(Opts::from_flags(0, FLAG_KEEP_SCREEN).keep_screen);
     }
 
     #[test]

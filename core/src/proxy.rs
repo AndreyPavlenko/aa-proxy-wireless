@@ -517,6 +517,7 @@ pub async fn run(
         bye: false,
     };
     let mut ov = Overlay::new(codec);
+    ov.set_keep_screen(opts.keep_screen);
     let mut plain = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     // The car's own messages failed (protocol, TLS): it is not just gone
