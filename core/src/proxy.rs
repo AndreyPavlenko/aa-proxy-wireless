@@ -631,8 +631,18 @@ pub async fn run(
                 None => false,
             };
             // The phone may have said goodbye during the map window
-            if !ended && !phone.closed && phone.bye.is_none() {
-                say_goodbye(&mut phone, &mut plain, &cause).await;
+            if !ended && !phone.closed {
+                if phone.bye == Some(BYE_REQUEST) {
+                    let finish = async {
+                        phone.drain().await?;
+                        until_eof(&mut phone).await
+                    };
+                    if let Ok(Err(e)) = tokio::time::timeout(BYE_WAIT, finish).await {
+                        debug!("phone: final goodbye flush: {e}");
+                    }
+                } else if phone.bye.is_none() {
+                    say_goodbye(&mut phone, &mut plain, &cause).await;
+                }
             }
         }
     }
