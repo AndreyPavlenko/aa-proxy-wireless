@@ -18,6 +18,10 @@ pub const FLAG_LEAVE_TO_MAP: i32 = 8;
 /// While the car shows its own screen (reverse camera), keep it from the phone: Android Auto then keeps its displays on and
 /// a full-screen app (Fermata) plays on, as behind another Android Auto app ([`crate::overlay`]).
 pub const FLAG_KEEP_SCREEN: i32 = 16;
+/// Convert car touchpad input into a GPU-composited mouse pointer + virtual touchscreen events.
+pub const FLAG_TOUCHPAD_MOUSE: i32 = 32;
+/// Convert D-pad / roller directions into a smooth GPU-composited mouse pointer + virtual touchscreen events.
+pub const FLAG_DPAD_MOUSE: i32 = 64;
 
 const DHU_MAKE: &str = "Google";
 const DHU_MODEL: &str = "Desktop Head Unit";
@@ -33,6 +37,10 @@ pub struct Opts {
     pub keep_screen: bool,
     /// Declare the Navigation key, to press it when the car vanishes ([`FLAG_LEAVE_TO_MAP`]).
     pub leave_to_map: bool,
+    /// Convert touchpad input into a mouse pointer + virtual touchscreen ([`FLAG_TOUCHPAD_MOUSE`]).
+    pub touchpad_mouse: bool,
+    /// Convert D-pad / roller directions into a smooth mouse pointer + virtual touchscreen ([`FLAG_DPAD_MOUSE`]).
+    pub dpad_mouse: bool,
 }
 
 impl Opts {
@@ -45,6 +53,8 @@ impl Opts {
             developer_mode: flags & FLAG_DEVELOPER_MODE != 0,
             keep_screen: flags & FLAG_KEEP_SCREEN != 0,
             leave_to_map: flags & FLAG_LEAVE_TO_MAP != 0,
+            touchpad_mouse: flags & FLAG_TOUCHPAD_MOUSE != 0,
+            dpad_mouse: flags & FLAG_DPAD_MOUSE != 0,
         }
     }
 }
@@ -242,9 +252,35 @@ fn service_kind(s: &Service) -> String {
             .collect();
         return format!("sensors({})", list.join(" "));
     }
-    let kind = if s.input_source_service.is_some() {
-        "input"
-    } else if s.media_source_service.is_some() {
+    if let Some(inp) = s.input_source_service.as_ref() {
+        let ts: Vec<String> = inp
+            .touchscreen
+            .iter()
+            .map(|t| format!("{}x{}({:?})", t.width(), t.height(), t.type_()))
+            .collect();
+        let pads: Vec<String> = inp
+            .touchpad
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}x{}(nav={},abs={},tap={})",
+                    p.width(),
+                    p.height(),
+                    p.ui_navigation(),
+                    p.ui_absolute(),
+                    p.tap_as_select()
+                )
+            })
+            .collect();
+        return format!(
+            "input(disp={} keys={:?} ts=[{}] pad=[{}])",
+            inp.display_id(),
+            inp.keycodes_supported,
+            ts.join(" "),
+            pads.join(" ")
+        );
+    }
+    let kind = if s.media_source_service.is_some() {
         "mic"
     } else if s.bluetooth_service.is_some() {
         "bluetooth"

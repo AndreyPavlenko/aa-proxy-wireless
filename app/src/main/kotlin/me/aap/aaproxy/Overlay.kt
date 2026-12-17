@@ -6,6 +6,10 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -49,9 +53,94 @@ object Overlay {
         val timeout: Long,
     )
 
+    internal data class Cursor(
+        val x: Float,
+        val y: Float,
+        val pressed: Boolean,
+    )
+
+    internal const val CURSOR_HOTSPOT_X = 12f / 64f
+    internal const val CURSOR_HOTSPOT_Y = 12f / 64f
+
     @Volatile
     internal var image: Image? = null
         private set
+
+    @Volatile
+    internal var cursor: Cursor? = null
+        private set
+
+    internal val cursorNormal: Bitmap by lazy { createCursorBitmap(false) }
+    internal val cursorPressed: Bitmap by lazy { createCursorBitmap(true) }
+
+    private fun updateWant() {
+        Native.overlay(image != null)
+    }
+
+    private fun createCursorBitmap(pressed: Boolean): Bitmap {
+        val size = 64
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val tipX = 12f
+        val tipY = 12f
+
+        if (pressed) {
+            val ringFill =
+                Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.FILL
+                    color = Color.argb(95, 0, 210, 255)
+                }
+            val ringStroke =
+                Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = 3f
+                    color = Color.argb(230, 0, 225, 255)
+                }
+            canvas.drawCircle(tipX, tipY, 10f, ringFill)
+            canvas.drawCircle(tipX, tipY, 10f, ringStroke)
+        }
+
+        val arrow =
+            Path().apply {
+                moveTo(tipX, tipY)
+                lineTo(tipX, tipY + 38f)
+                lineTo(tipX + 10f, tipY + 29f)
+                lineTo(tipX + 16f, tipY + 42f)
+                lineTo(tipX + 22f, tipY + 39f)
+                lineTo(tipX + 16f, tipY + 26f)
+                lineTo(tipX + 28f, tipY + 26f)
+                close()
+            }
+
+        val shadow =
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL_AND_STROKE
+                strokeWidth = 6f
+                strokeJoin = Paint.Join.ROUND
+                color = Color.argb(110, 0, 0, 0)
+            }
+        canvas.save()
+        canvas.translate(2f, 2.5f)
+        canvas.drawPath(arrow, shadow)
+        canvas.restore()
+
+        val outline =
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 4.5f
+                strokeJoin = Paint.Join.ROUND
+                strokeCap = Paint.Cap.ROUND
+                color = Color.BLACK
+            }
+        val fill =
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = if (pressed) Color.rgb(215, 245, 255) else Color.WHITE
+            }
+        canvas.drawPath(arrow, outline)
+        canvas.drawPath(arrow, fill)
+        return bmp
+    }
 
     private val main = Handler(Looper.getMainLooper())
     private val timer = Runnable(::hide)
@@ -110,7 +199,7 @@ object Overlay {
                     main.removeCallbacks(timer)
                     main.postDelayed(timer, DRAW_WAIT_MS)
                     tc?.redraw()
-                    Native.overlay(true)
+                    updateWant()
                 } catch (e: Exception) {
                     Log.e(TAG, "Overlay intent rejected", e)
                 }
@@ -123,7 +212,36 @@ object Overlay {
         shown = null
         main.removeCallbacks(timer)
         tc?.redraw()
-        Native.overlay(false)
+        updateWant()
+    }
+
+    /** Clears the virtual mouse cursor when a proxy session stops. */
+    fun resetCursor() {
+        if (cursor != null) {
+            cursor = null
+            tc?.redraw()
+        }
+    }
+
+    @Suppress("unused") // JNI upcall
+    @JvmStatic
+    fun cursor(
+        visible: Boolean,
+        x: Float,
+        y: Float,
+        pressed: Boolean,
+    ) {
+        cursor =
+            if (visible) {
+                Cursor(
+                    x.let { if (it.isNaN()) 0.5f else it.coerceIn(0f, 1f) },
+                    y.let { if (it.isNaN()) 0.5f else it.coerceIn(0f, 1f) },
+                    pressed,
+                )
+            } else {
+                null
+            }
+        tc?.redraw()
     }
 
     /** Overlay thread: [img] has been composited into a frame, so its countdown starts. */
