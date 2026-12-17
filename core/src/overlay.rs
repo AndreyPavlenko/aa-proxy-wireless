@@ -72,6 +72,8 @@ pub trait Codec {
     fn stop(&mut self);
     /// The car's video geometry became known or changed.
     fn screen(&mut self, _size: (i32, i32), _view: [i32; 4], _dpi: i32) {}
+    /// Updates the virtual mouse pointer drawn over the video stream.
+    fn cursor(&mut self, _visible: bool, _x: f32, _y: f32, _pressed: bool) {}
 }
 
 #[derive(Default)]
@@ -193,6 +195,8 @@ pub(crate) struct Overlay {
     phone: Vec<Vec<u8>>,
     /// Keep the screen from the phone while the car shows its own (`set_keep_screen`).
     keep: bool,
+    /// Keep the transcoder active from media start without dynamic focus-toggle switching (mouse pointer mode).
+    always: bool,
     /// The phone's video media session runs (START..STOP).
     started: bool,
     /// The car shows its own screen and the phone does not know: phone video is dropped and acked here.
@@ -289,6 +293,7 @@ impl Overlay {
             car: Vec::new(),
             phone: Vec::new(),
             keep: false,
+            always: false,
             started: false,
             blind: false,
             back: None,
@@ -304,6 +309,26 @@ impl Overlay {
     /// is dropped and acked in the car's name. When the car gives the screen back, a toggle gets a key frame for it.
     pub fn set_keep_screen(&mut self, on: bool) {
         self.keep = on;
+    }
+
+    /// Keeps the transcoder active from `MEDIA_MESSAGE_START` without toggling video focus on cursor show/hide.
+    /// Prevents head units / CarPlay dongles from dropping projection when Android Auto responds to focus toggles
+    /// with `MEDIA_MESSAGE_STOP`.
+    pub fn set_always(&mut self, on: bool) {
+        self.always = on;
+    }
+
+    /// Updates the virtual mouse pointer on the platform compositor.
+    pub fn set_cursor(&mut self, visible: bool, x: f32, y: f32, pressed: bool) {
+        if let Some(c) = self.codec.as_mut() {
+            c.cursor(visible, x, y, pressed);
+        }
+    }
+
+    /// Current parsed video frame size and visible viewport, once SPS/PPS has been seen.
+    pub fn geometry(&self) -> Option<((i32, i32), [i32; 4])> {
+        let (size, view, _) = self.screen;
+        (size.0 > 0 && size.1 > 0).then_some((size, view))
     }
 
     /// Completes when outputs or a want change are pending.
@@ -544,7 +569,7 @@ impl Overlay {
             }
             _ => {}
         }
-        let want = WANT.load(Relaxed);
+        let want = self.want_active();
         self.latched &= want;
         match self.state {
             State::Pass if self.wanted() => {
@@ -643,12 +668,29 @@ impl Overlay {
         (n > 0 && self.video.is_some()).then(|| self.ack(n))
     }
 
+    fn want_active(&self) -> bool {
+        self.always || WANT.load(Relaxed)
+    }
+
     fn wanted(&self) -> bool {
-        WANT.load(Relaxed)
+        self.want_active()
+            && self.started
             && !self.latched
             && self.video.is_some()
             && self.h264
             && !self.cfg.is_empty()
+            && projected(self.focus)
+            && self.codec.is_some()
+            && !self.blind
+    }
+
+    /// True when `always` mode can enter `State::Starting` directly at `MEDIA_MESSAGE_START`
+    /// (before `CODEC_CONFIG` populates `self.cfg`, since `START` is immediately followed by `CODEC_CONFIG` + IDR).
+    fn can_start_always(&self) -> bool {
+        self.always
+            && !self.latched
+            && self.video.is_some()
+            && self.h264
             && projected(self.focus)
             && self.codec.is_some()
             && !self.blind
@@ -715,7 +757,7 @@ impl Overlay {
                     self.back = Some((Ask::Later, retried));
                 }
                 // A fresh media session sends CODEC_CONFIG and an IDR by itself.
-                if self.state == State::Pass && self.wanted() {
+                if self.state == State::Pass && (self.wanted() || self.can_start_always()) {
                     info!("overlay: switching in at media start");
                     self.starting(Instant::now());
                 }
@@ -781,6 +823,12 @@ impl Overlay {
     }
 
     fn switch_in(&mut self, msg: Vec<u8>) {
+        if self.cfg.is_empty() || self.size.0 <= 0 || self.size.1 <= 0 {
+            warn!("overlay: no SPS/PPS cached at switch_in, passing through");
+            self.abort(false);
+            self.car.push(msg);
+            return;
+        }
         let gen = GEN.fetch_add(1, Relaxed);
         let (fps, view, _) = self.view();
         let (w, h) = self.size;
@@ -2107,5 +2155,89 @@ mod tests {
         ov.car(0, &mut encode(SDR, &sdr));
         let fps: Vec<i32> = ov.configs.iter().map(|c| c.0).collect();
         assert_eq!(fps, [60, 30]);
+    }
+
+    /// In always-on mouse overlay mode, transcoding begins cleanly at MEDIA_MESSAGE_START
+    /// with zero VIDEO_FOCUS_NATIVE toggles, preserving crisp default bitrate and never causing
+    /// head units / CarPlay dongles to drop projection on cursor show/hide.
+    #[test]
+    fn always_mode_starts_at_media_start_without_focus_toggles() {
+        let serial = lock(&SERIAL);
+        want(false);
+        let fake = Fake::default();
+        let mut t = T {
+            calls: fake.calls.clone(),
+            fail: fake.fail.clone(),
+            ov: Overlay::new(Some(Box::new(fake))),
+            now: Instant::now(),
+            car: Vec::new(),
+            phone: Vec::new(),
+            fwd: Vec::new(),
+            sent: 0,
+            acked: 0,
+            hu: 0,
+            _serial: serial,
+        };
+        t.ov.set_always(true);
+        let mut sdr = ServiceDiscoveryResponse::new();
+        let mut s = Service::new();
+        s.set_id(CH.into());
+        let sink = s.media_sink_service.mut_or_insert_default();
+        sink.set_display_type(DisplayType::DISPLAY_TYPE_MAIN);
+        let mut c = VideoConfiguration::new();
+        c.set_frame_rate(VideoFrameRateType::VIDEO_FPS_30);
+        c.set_height_margin(360);
+        sink.video_configs.push(c);
+        sdr.services.push(s);
+        assert!(t.ov.car(0, &mut encode(SDR, &sdr)));
+        let mut setup = Setup::new();
+        setup.set_type(MediaCodecType::MEDIA_CODEC_VIDEO_H264_BP);
+        t.send(&encode(SETUP, &setup));
+        t.start();
+        t.car.clear();
+
+        // Phone sends CODEC_CONFIG then IDR right after START.
+        t.send(&cfg(&params()));
+        t.send(&data(1, &idr()));
+        match &t.calls()[..] {
+            [Call::Start(gen, _, (1920, 1080), 30, 8_000_000, [0, 180, 1920, 720]), Call::Input(_, i0, true)] =>
+            {
+                t.out(*gen, &params(), 0, PARAMS);
+                t.out(*gen, &idr(), *i0, KEY);
+            }
+            c => panic!("unexpected calls: {c:?}"),
+        }
+        assert_eq!(t.toggles(), 0);
+        t.poll(10);
+        assert_eq!(t.toggles(), 0);
+        t.settle(0);
+
+        // Even if the phone stops and restarts video, polling in between must NOT emit any toggle.
+        t.send(&encode(STOP, &Stop::new()));
+        assert_eq!(t.calls(), [Call::Stop]);
+        t.poll(1);
+        assert_eq!(t.toggles(), 0);
+        t.start();
+        t.send(&cfg(&params()));
+        t.send(&data(2, &idr()));
+        assert_eq!(t.toggles(), 0);
+        assert!(matches!(t.calls()[..], [Call::Start(..), Call::Input(..)]));
+    }
+
+    /// Polling between MEDIA_MESSAGE_STOP and MEDIA_MESSAGE_START must not emit a focus toggle.
+    #[test]
+    fn stop_then_poll_before_start_does_not_toggle() {
+        let mut t = T::new(true);
+        t.active();
+        let toggles = t.toggles();
+        t.send(&encode(STOP, &Stop::new()));
+        t.calls();
+        t.poll(1);
+        assert_eq!(t.toggles(), toggles);
+        t.start();
+        t.send(&cfg(&params()));
+        t.send(&data(3, &idr()));
+        assert_eq!(t.toggles(), toggles);
+        assert!(matches!(t.calls()[..], [Call::Start(..), Call::Input(..)]));
     }
 }

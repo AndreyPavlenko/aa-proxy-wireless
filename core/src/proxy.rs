@@ -2,17 +2,20 @@
 // Ported from aa-proxy-rs mitm.rs proxy() (Copyright (C) Mariusz Białończyk and aa-proxy-rs contributors), GPL-2.0-only.
 
 use crate::frame::{self, Header, ENCRYPTED, FIRST, LAST, MASK};
+use crate::mouse::{InputAction, Mouse};
 use crate::overlay::{Codec, Overlay};
 use crate::patch::{log_services, Opts, Patcher};
 use crate::protos::key_event::Key;
 use crate::protos::ControlMessageType::{
     MESSAGE_BYEBYE_REQUEST, MESSAGE_BYEBYE_RESPONSE, MESSAGE_ENCAPSULATED_SSL,
+    MESSAGE_SERVICE_DISCOVERY_RESPONSE,
 };
 use crate::protos::InputMessageId::{
     INPUT_MESSAGE_INPUT_REPORT, INPUT_MESSAGE_KEY_BINDING_REQUEST,
 };
 use crate::protos::{
     ByeByeReason, ByeByeRequest, ByeByeResponse, InputReport, KeyBindingRequest, KeyCode,
+    ServiceDiscoveryResponse,
 };
 use crate::{diag, tls, Result};
 use log::{debug, info, warn};
@@ -184,9 +187,10 @@ impl Side {
     }
 }
 
-/// Delivers car->phone messages reassembled on ch0, the overlay's video channel and channels the patcher wants patched.
+/// Delivers car->phone messages reassembled on ch0, the overlay's video channel, the car's input channel, and channels the patcher wants patched.
 struct Rewriter {
     patcher: Patcher,
+    mouse: Mouse,
     /// Channel -> (FIRST frame flags, max length, plaintext so far).
     asm: HashMap<u8, (u8, usize, Vec<u8>)>,
     diag: bool,
@@ -195,6 +199,10 @@ struct Rewriter {
 }
 
 impl Rewriter {
+    fn wants_input(&self, ch: u8) -> bool {
+        (self.mouse.enabled() || self.diag) && self.mouse.input_channel() == Some(ch)
+    }
+
     /// False if the frame is not part of a patchable message and must be relayed as is.
     fn frame(
         &mut self,
@@ -206,6 +214,7 @@ impl Rewriter {
         ov: &mut Overlay,
     ) -> Result<bool> {
         let first = h.flags & FIRST != 0;
+        let wants_input = self.wants_input(h.ch);
         let mut e = match self.asm.entry(h.ch) {
             Entry::Occupied(_) if first => {
                 return Err(format!(
@@ -220,7 +229,8 @@ impl Rewriter {
                 if first
                     && (h.ch == 0
                         || (ov.video == Some(h.ch) && h.flags & LAST == 0)
-                        || self.patcher.wants(h.ch)) =>
+                        || self.patcher.wants(h.ch)
+                        || wants_input) =>
             {
                 // total is 0 on single-frame messages.
                 let max = match h.total as usize {
@@ -240,6 +250,7 @@ impl Rewriter {
             return Ok(true);
         }
         let (flags, _, mut msg) = e.remove();
+        let base = flags & !MASK;
         if h.ch == 0 {
             self.bye |= bye_id(&msg).is_some();
             car_control(&msg, self.diag)?;
@@ -247,10 +258,39 @@ impl Rewriter {
             log_services(&msg);
         }
         self.patcher.car_to_phone(h.ch, &mut msg)?;
+        if h.ch == 0
+            && msg.starts_with(&(MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16).to_be_bytes())
+        {
+            if let Ok(mut sdr) = ServiceDiscoveryResponse::parse_from_bytes(&msg[2..]) {
+                if self.mouse.on_sdr(&mut sdr) {
+                    msg.truncate(2);
+                    sdr.write_to_vec(&mut msg)?;
+                }
+            }
+        } else if self.wants_input(h.ch) {
+            if let Some((size, view)) = ov.geometry() {
+                self.mouse.on_screen(size, view);
+            }
+            let action = self.mouse.on_car_input(&mut msg, self.diag, Instant::now());
+            if let Some(c) = self.mouse.take_cursor_update() {
+                ov.set_cursor(c.visible, c.x, c.y, c.pressed);
+            }
+            match action {
+                InputAction::Forward => {}
+                InputAction::Drop => return Ok(true),
+                InputAction::Replace(msgs) => {
+                    for m in msgs {
+                        for (kind, range) in frame::fragments(m.len()) {
+                            put(dst, out, h.ch, base | kind, m.len() as u32, &m[range])?;
+                        }
+                    }
+                    return Ok(true);
+                }
+            }
+        }
         if !ov.car(h.ch, &mut msg) {
             return Ok(true);
         }
-        let base = flags & !MASK;
         for (kind, range) in frame::fragments(msg.len()) {
             put(dst, out, h.ch, base | kind, msg.len() as u32, &msg[range])?;
         }
@@ -583,28 +623,34 @@ pub async fn run(
     let mut phone = Side::new("phone", phone, tls::client(certs)?, Stage::Wait)?;
     let mut rw = Rewriter {
         patcher: Patcher::new(opts),
+        mouse: Mouse::new(opts.touchpad_mouse, opts.dpad_mouse),
         asm: HashMap::new(),
         diag,
         bye: false,
     };
     let mut ov = Overlay::new(codec);
     ov.set_keep_screen(opts.keep_screen);
+    ov.set_always(opts.touchpad_mouse || opts.dpad_mouse);
     let mut plain = Vec::new();
     let mut unbind = Unbind::default();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut mouse_tick = tokio::time::interval(Duration::from_millis(16));
+    mouse_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // The car's own messages failed (protocol, TLS): it is not just gone
     let mut car_failed = false;
     let end: Result<()> = async {
         loop {
             let rd = [car.can_read(&phone), phone.can_read(&car)];
+            let fast_tick = rw.mouse.needs_fast_tick();
             // Readiness futures borrow the sockets immutably and are cancel-safe; so is Notified.
-            let (timed, poll) = tokio::select! {
-                r = car.sock.readable(), if rd[0] => r.map(|_| (false, false))?,
-                r = phone.sock.readable(), if rd[1] => r.map(|_| (false, false))?,
-                r = car.sock.writable(), if car.pending() > 0 => r.map(|_| (false, false))?,
-                r = phone.sock.writable(), if phone.pending() > 0 => r.map(|_| (false, false))?,
-                _ = tick.tick() => (true, true),
-                _ = ov.woken() => (false, true),
+            let (timed, poll, m_tick) = tokio::select! {
+                r = car.sock.readable(), if rd[0] => r.map(|_| (false, false, false))?,
+                r = phone.sock.readable(), if rd[1] => r.map(|_| (false, false, false))?,
+                r = car.sock.writable(), if car.pending() > 0 => r.map(|_| (false, false, false))?,
+                r = phone.sock.writable(), if phone.pending() > 0 => r.map(|_| (false, false, false))?,
+                _ = tick.tick() => (true, true, true),
+                _ = mouse_tick.tick(), if fast_tick => (false, false, true),
+                _ = ov.woken() => (false, true, false),
             };
             if timed {
                 let now = Instant::now();
@@ -665,6 +711,27 @@ pub async fn run(
                 })?;
                 if !(c || p) {
                     break;
+                }
+            }
+            if m_tick && rw.mouse.enabled() {
+                if let Some((size, view)) = ov.geometry() {
+                    rw.mouse.on_screen(size, view);
+                }
+                let synth = rw.mouse.poll(Instant::now());
+                if let Some(ch) = rw.mouse.input_channel() {
+                    for m in synth {
+                        put(
+                            &mut phone.tls,
+                            &mut phone.out,
+                            ch,
+                            ENCRYPTED | FIRST | LAST,
+                            0,
+                            &m,
+                        )?;
+                    }
+                }
+                if let Some(c) = rw.mouse.take_cursor_update() {
+                    ov.set_cursor(c.visible, c.x, c.y, c.pressed);
                 }
             }
             if poll {
@@ -1596,6 +1663,7 @@ mod tests {
                 dpi: 160,
                 ..Opts::default()
             }),
+            mouse: Mouse::new(false, false),
             asm: HashMap::new(),
             diag: false,
             bye: false,

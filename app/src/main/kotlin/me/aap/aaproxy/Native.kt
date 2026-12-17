@@ -8,6 +8,8 @@ object Native {
     const val FLAG_DEVELOPER_MODE = 4
     const val FLAG_LEAVE_TO_MAP = 8
     const val FLAG_KEEP_SCREEN = 16
+    const val FLAG_TOUCHPAD_MOUSE = 32
+    const val FLAG_DPAD_MOUSE = 64
     const val OUT_KEY = 1
     const val OUT_CONFIG = 2
     const val OUT_FAILED = 4

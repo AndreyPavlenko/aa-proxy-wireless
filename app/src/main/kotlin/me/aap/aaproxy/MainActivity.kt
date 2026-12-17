@@ -221,6 +221,8 @@ class MainActivity : ComponentActivity() {
                     Toggle(stringResource(R.string.dev), stringResource(R.string.dev_desc), prefs::developerMode)
                     Toggle(stringResource(R.string.keep_screen), stringResource(R.string.keep_screen_desc), prefs::keepScreen)
                     Toggle(stringResource(R.string.leave_to_map), stringResource(R.string.leave_to_map_desc), prefs::leaveToMap)
+                    Toggle(stringResource(R.string.touchpad_mouse), stringResource(R.string.touchpad_mouse_desc), prefs::touchpadMouse)
+                    Toggle(stringResource(R.string.dpad_mouse), stringResource(R.string.dpad_mouse_desc), prefs::dpadMouse)
                     Hint(stringResource(R.string.changes_hint))
                 }
 
