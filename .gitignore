@@ -1,9 +1,11 @@
 .*/
 !.github/
 !.gitignore
-!README.md
-*.iml
 *.md
+!README.md
+!CONTRIBUTING.md
+!.github/pull_request_template.md
+*.iml
 build/
 local.properties
 /certificates/
