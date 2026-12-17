@@ -338,7 +338,9 @@ impl Unbind {
                 )
                 .into());
             }
-            if !plain.starts_with(&(INPUT_MESSAGE_KEY_BINDING_REQUEST as u16).to_be_bytes()) {
+            // The first frame may end inside the message ID: collect it as long as it may still be a binding request
+            let id = (INPUT_MESSAGE_KEY_BINDING_REQUEST as u16).to_be_bytes();
+            if !id.starts_with(&plain[..plain.len().min(id.len())]) {
                 return Ok(Bind::Relay);
             }
             self.asm = Some((h.flags, Vec::new()));
@@ -1273,15 +1275,59 @@ mod tests {
     /// vanished car first presses it, then, after the map window, says goodbye.
     #[test]
     fn vanished_car_leaves_to_map() {
-        leaves_to_map(false, false);
+        leaves_to_map(false, 0);
         // A car with its own Navigation key: the key is pressed, the binding request is the phone's as is
-        leaves_to_map(true, false);
-        // A binding request in two frames is collected, so that the key is kept out of it all the same
-        leaves_to_map(false, true);
-        leaves_to_map(true, true);
+        leaves_to_map(true, 0);
+        // A binding request in two frames is collected, so that the key is kept out of it all the same, also when the
+        // first frame ends inside or right after the message ID
+        for at in [1, 2, 3] {
+            leaves_to_map(false, at);
+            leaves_to_map(true, at);
+        }
     }
 
-    fn leaves_to_map(car_has_nav: bool, split: bool) {
+    /// A message held because its first frame ended inside the ID of a binding request goes on unchanged if it turns
+    /// out to be another one.
+    #[test]
+    fn held_other_message_goes_on_unchanged() {
+        let mut u = Unbind {
+            ch: Some(3),
+            asm: None,
+        };
+        let h = |flags| Header {
+            ch: 3,
+            flags,
+            total: 0,
+            hlen: 0,
+            len: 0,
+        };
+        let other = (INPUT_MESSAGE_INPUT_REPORT as u16).to_be_bytes();
+        let id = (INPUT_MESSAGE_KEY_BINDING_REQUEST as u16).to_be_bytes();
+        // Same first byte, so the frame is held ...
+        assert_eq!(other[0], id[0]);
+        assert!(matches!(
+            u.frame(h(ENCRYPTED | FIRST), &other[..1]).unwrap(),
+            Bind::Held
+        ));
+        let mut rest = other[1..].to_vec();
+        rest.extend_from_slice(b"report");
+        match u.frame(h(ENCRYPTED | LAST), &rest).unwrap() {
+            Bind::Whole(flags, msg) => {
+                assert_eq!(flags, ENCRYPTED | FIRST);
+                assert_eq!(&msg[..2], &other);
+                assert_eq!(&msg[2..], b"report");
+            }
+            _ => panic!("not collected"),
+        }
+        // ... and a first byte that cannot start the ID is relayed at once
+        assert!(matches!(
+            u.frame(h(ENCRYPTED | FIRST), &[id[0] ^ 1]).unwrap(),
+            Bind::Relay
+        ));
+    }
+
+    /// `split`: where the binding request is cut in two frames, 0 for one frame.
+    fn leaves_to_map(car_has_nav: bool, split: usize) {
         let nav = KeyCode::KEYCODE_NAVIGATION as i32;
         let home = KeyCode::KEYCODE_HOME as i32;
         let mut sdr = ServiceDiscoveryResponse::new();
@@ -1316,9 +1362,9 @@ mod tests {
                 got.services[0].input_source_service.keycodes_supported,
                 [home, nav]
             );
-            if split {
-                p.send(3, ENCRYPTED | FIRST, bound.len() as u32, &bound[..3]);
-                p.send(3, ENCRYPTED | LAST, 0, &bound[3..]);
+            if split > 0 {
+                p.send(3, ENCRYPTED | FIRST, bound.len() as u32, &bound[..split]);
+                p.send(3, ENCRYPTED | LAST, 0, &bound[split..]);
             } else {
                 p.send(3, ENCRYPTED | FIRST | LAST, 0, &bound);
             }
@@ -1365,7 +1411,7 @@ mod tests {
             }
             assert_eq!(m, binding(asked));
             // Relayed as the phone sent it when there was nothing to take out, else whole
-            assert_eq!(h.flags & MASK == FIRST, split && car_has_nav);
+            assert_eq!(h.flags & MASK == FIRST, split > 0 && car_has_nav);
             assert_eq!(c.recv().1, b"\x00\x0bpong");
         };
         session(
