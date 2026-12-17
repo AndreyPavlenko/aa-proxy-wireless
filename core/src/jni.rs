@@ -1,5 +1,6 @@
 //! JNI entry points for `me.aap.aaproxy.Native`, `me.aap.aaproxy.Overlay` upcalls and logcat logging.
 
+use crate::mic::{self, MicSink};
 use crate::overlay::{self, Codec, FAILED, HDR};
 use crate::Opts;
 use jni::errors::LogErrorAndDefault;
@@ -149,6 +150,75 @@ impl Codec for Jni {
     }
 }
 
+/// Microphone bridge backed by the static methods of `me.aap.aaproxy.PhoneMic`.
+struct JniMic {
+    vm: JavaVM,
+    class: Global<JClass<'static>>,
+}
+
+impl JniMic {
+    fn call<T>(
+        &self,
+        name: &JNIStr,
+        f: impl FnOnce(&mut Env, &JClass) -> jni::errors::Result<T>,
+    ) -> Option<T> {
+        self.vm
+            .with_top_local_frame(|env| {
+                let res = env.with_local_frame(4, |env| f(env, &self.class));
+                if env.exception_check() {
+                    env.exception_describe();
+                    env.exception_clear();
+                }
+                res
+            })
+            .map_err(|e| warn!("mic: {name}: {e}"))
+            .ok()
+    }
+}
+
+impl MicSink for JniMic {
+    fn start(&mut self, sample_rate: u32, channels: u8) -> bool {
+        self.call(jni_str!("start"), |env, class| {
+            let args = [(sample_rate as jint).into(), (channels as jint).into()];
+            env.call_static_method(class, jni_str!("start"), jni_sig!("(II)Z"), &args)?
+                .z()
+        })
+        .unwrap_or(false)
+    }
+
+    fn stop(&mut self) {
+        self.call(jni_str!("stop"), |env, class| {
+            env.call_static_method(class, jni_str!("stop"), jni_sig!("()V"), &[])
+                .map(drop)
+        });
+    }
+}
+
+/// Pushes one chunk of 16-bit signed LE PCM from `PhoneMic`'s direct ByteBuffer into the ring buffer.
+#[no_mangle]
+pub extern "system" fn Java_me_aap_aaproxy_Native_micPcm(
+    mut env: EnvUnowned,
+    _class: JClass,
+    buf: JByteBuffer,
+    len: jint,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        if let (Ok(ptr), Ok(cap), Ok(len)) = (
+            env.get_direct_buffer_address(&buf),
+            env.get_direct_buffer_capacity(&buf),
+            usize::try_from(len),
+        ) {
+            if len > 0 && len <= cap {
+                // SAFETY: `len <= cap` within the direct ByteBuffer owned by Kotlin for this call.
+                let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                mic::push_pcm(slice);
+            }
+        }
+        Ok(())
+    })
+    .resolve::<LogErrorAndDefault>();
+}
+
 /// Sets whether the overlay is wanted and wakes the current session.
 #[no_mangle]
 pub extern "system" fn Java_me_aap_aaproxy_Native_overlay(
@@ -233,6 +303,20 @@ pub extern "system" fn Java_me_aap_aaproxy_Native_run<'local>(
             })
             .ok()
             .map(|j| Box::new(j) as Box<dyn Codec>);
+        let mic = env
+            .find_class(jni_str!("me/aap/aaproxy/PhoneMic"))
+            .and_then(|c| {
+                Ok(JniMic {
+                    class: env.new_global_ref(c)?,
+                    vm: env.get_java_vm()?,
+                })
+            })
+            .map_err(|e| {
+                env.exception_clear();
+                warn!("phone mic unavailable: {e}");
+            })
+            .ok()
+            .map(|m| Box::new(m) as Box<dyn MicSink>);
         let res = match cert_dir.try_to_string(env) {
             Ok(dir) => catch_unwind(AssertUnwindSafe(|| {
                 crate::run(
@@ -242,6 +326,7 @@ pub extern "system" fn Java_me_aap_aaproxy_Native_run<'local>(
                     Opts::from_flags(dpi, flags),
                     diag != 0,
                     codec,
+                    mic,
                 )
                 .map_err(|e| e.to_string())
             }))

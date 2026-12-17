@@ -18,6 +18,8 @@ pub const FLAG_LEAVE_TO_MAP: i32 = 8;
 /// While the car shows its own screen (reverse camera), keep it from the phone: Android Auto then keeps its displays on and
 /// a full-screen app (Fermata) plays on, as behind another Android Auto app ([`crate::overlay`]).
 pub const FLAG_KEEP_SCREEN: i32 = 16;
+/// Bridge phone microphone PCM into Android Auto's audio input channel instead of the head unit's mic.
+pub const FLAG_PHONE_MIC: i32 = 32;
 
 const DHU_MAKE: &str = "Google";
 const DHU_MODEL: &str = "Desktop Head Unit";
@@ -33,6 +35,8 @@ pub struct Opts {
     pub keep_screen: bool,
     /// Declare the Navigation key, to press it when the car vanishes ([`FLAG_LEAVE_TO_MAP`]).
     pub leave_to_map: bool,
+    /// Bridge phone microphone PCM into Android Auto's audio input channel ([`FLAG_PHONE_MIC`]).
+    pub phone_mic: bool,
 }
 
 impl Opts {
@@ -45,6 +49,7 @@ impl Opts {
             developer_mode: flags & FLAG_DEVELOPER_MODE != 0,
             keep_screen: flags & FLAG_KEEP_SCREEN != 0,
             leave_to_map: flags & FLAG_LEAVE_TO_MAP != 0,
+            phone_mic: flags & FLAG_PHONE_MIC != 0,
         }
     }
 }
@@ -540,6 +545,7 @@ mod tests {
             }
         );
         assert!(Opts::from_flags(0, FLAG_KEEP_SCREEN).keep_screen);
+        assert!(Opts::from_flags(0, FLAG_PHONE_MIC).phone_mic);
     }
 
     #[test]
