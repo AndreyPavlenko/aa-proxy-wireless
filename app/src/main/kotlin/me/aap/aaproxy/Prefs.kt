@@ -45,6 +45,7 @@ class Prefs(
     // While the car shows its own screen (reverse camera), keep it from the phone: a full-screen app (Fermata) plays on
     var keepScreen by flag()
     var leaveToMap by flag(true)
+    var phoneMic by flag()
     var diag by flag()
     var autoUpdate by flag()
 
@@ -54,7 +55,8 @@ class Prefs(
                 (if (videoInMotion) Native.FLAG_VIDEO_IN_MOTION else 0) or
                 (if (developerMode) Native.FLAG_DEVELOPER_MODE else 0) or
                 (if (keepScreen) Native.FLAG_KEEP_SCREEN else 0) or
-                (if (leaveToMap) Native.FLAG_LEAVE_TO_MAP else 0)
+                (if (leaveToMap) Native.FLAG_LEAVE_TO_MAP else 0) or
+                (if (phoneMic) Native.FLAG_PHONE_MIC else 0)
 
     private fun flag(default: Boolean = false) =
         object : ReadWriteProperty<Any?, Boolean> {

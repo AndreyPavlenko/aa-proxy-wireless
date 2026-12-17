@@ -5,3 +5,7 @@
     public static void stop();
     public static void screen(int, int, int, int, int, int, int);
 }
+-keep class me.aap.aaproxy.PhoneMic {
+    public static boolean start(int, int);
+    public static void stop();
+}

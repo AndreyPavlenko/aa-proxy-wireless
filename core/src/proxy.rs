@@ -2,17 +2,23 @@
 // Ported from aa-proxy-rs mitm.rs proxy() (Copyright (C) Mariusz Białończyk and aa-proxy-rs contributors), GPL-2.0-only.
 
 use crate::frame::{self, Header, ENCRYPTED, FIRST, LAST, MASK};
+use crate::mic::{MicBridge, MicSink};
 use crate::overlay::{Codec, Overlay};
 use crate::patch::{log_services, Opts, Patcher};
 use crate::protos::key_event::Key;
 use crate::protos::ControlMessageType::{
-    MESSAGE_BYEBYE_REQUEST, MESSAGE_BYEBYE_RESPONSE, MESSAGE_ENCAPSULATED_SSL,
+    MESSAGE_AUDIO_FOCUS_NOTIFICATION, MESSAGE_AUDIO_FOCUS_REQUEST, MESSAGE_BYEBYE_REQUEST,
+    MESSAGE_BYEBYE_RESPONSE, MESSAGE_ENCAPSULATED_SSL, MESSAGE_SERVICE_DISCOVERY_RESPONSE,
+    MESSAGE_VOICE_SESSION_NOTIFICATION,
 };
 use crate::protos::InputMessageId::{
     INPUT_MESSAGE_INPUT_REPORT, INPUT_MESSAGE_KEY_BINDING_REQUEST,
 };
 use crate::protos::{
-    ByeByeReason, ByeByeRequest, ByeByeResponse, InputReport, KeyBindingRequest, KeyCode,
+    AudioFocusNotification, AudioFocusRequestNotification, AudioFocusRequestType,
+    AudioFocusStateType, ByeByeReason, ByeByeRequest, ByeByeResponse, InputReport,
+    KeyBindingRequest, KeyCode, ServiceDiscoveryResponse, VoiceSessionNotification,
+    VoiceSessionStatus,
 };
 use crate::{diag, tls, Result};
 use log::{debug, info, warn};
@@ -43,6 +49,119 @@ const BYE_WAIT: Duration = Duration::from_secs(1);
 const MAP_WAIT: Duration = Duration::from_secs(1);
 const BYE_REQUEST: u16 = MESSAGE_BYEBYE_REQUEST as u16;
 const BYE_RESPONSE: u16 = MESSAGE_BYEBYE_RESPONSE as u16;
+const VOICE_SESSION: u16 = MESSAGE_VOICE_SESSION_NOTIFICATION as u16;
+const AUDIO_FOCUS_REQ: u16 = MESSAGE_AUDIO_FOCUS_REQUEST as u16;
+const AUDIO_FOCUS_NOTIF: u16 = MESSAGE_AUDIO_FOCUS_NOTIFICATION as u16;
+/// Fallback delay before granting an unanswered transient audio focus request (Android Auto times out at 500 ms).
+const AUDIO_FOCUS_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Works around head units / CarPlay-to-AA dongles (e.g. Ottocast Play2Video Ultra) that answer
+/// `AUDIO_FOCUS_GAIN_TRANSIENT` with `GAIN_MEDIA_ONLY` (disabling TTS) and/or drop transient focus
+/// retries, which otherwise causes Android Auto to hit its 500 ms focus timeout and immediately
+/// terminate voice commands / Google Assistant.
+#[derive(Default)]
+struct AudioFocusFix {
+    voice_active: bool,
+    pending: Option<(AudioFocusRequestType, Instant)>,
+}
+
+impl AudioFocusFix {
+    fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn on_phone_ch0(&mut self, msg: &[u8], now: Instant) {
+        let Some(&id_bytes) = msg.first_chunk::<2>() else {
+            return;
+        };
+        match u16::from_be_bytes(id_bytes) {
+            VOICE_SESSION => {
+                if let Ok(v) = VoiceSessionNotification::parse_from_bytes(&msg[2..]) {
+                    match v.status() {
+                        VoiceSessionStatus::VOICE_SESSION_START => self.voice_active = true,
+                        VoiceSessionStatus::VOICE_SESSION_END => self.voice_active = false,
+                    }
+                }
+            }
+            AUDIO_FOCUS_REQ => {
+                if let Ok(r) = AudioFocusRequestNotification::parse_from_bytes(&msg[2..]) {
+                    match r.request() {
+                        req @ (AudioFocusRequestType::AUDIO_FOCUS_GAIN_TRANSIENT
+                        | AudioFocusRequestType::AUDIO_FOCUS_GAIN_TRANSIENT_MAY_DUCK) => {
+                            self.pending = Some((req, now));
+                        }
+                        AudioFocusRequestType::AUDIO_FOCUS_GAIN
+                        | AudioFocusRequestType::AUDIO_FOCUS_RELEASE => {
+                            self.pending = None;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_car_ch0(&mut self, msg: &mut Vec<u8>) -> Result<()> {
+        let Some(&id_bytes) = msg.first_chunk::<2>() else {
+            return Ok(());
+        };
+        if u16::from_be_bytes(id_bytes) != AUDIO_FOCUS_NOTIF {
+            return Ok(());
+        }
+        let Ok(mut notif) = AudioFocusNotification::parse_from_bytes(&msg[2..]) else {
+            return Ok(());
+        };
+        let prev_pending = self.pending.take().map(|(r, _)| r);
+        if notif.focus_state() == AudioFocusStateType::AUDIO_FOCUS_STATE_GAIN_MEDIA_ONLY
+            && (self.voice_active
+                || matches!(
+                    prev_pending,
+                    Some(
+                        AudioFocusRequestType::AUDIO_FOCUS_GAIN_TRANSIENT
+                            | AudioFocusRequestType::AUDIO_FOCUS_GAIN_TRANSIENT_MAY_DUCK
+                    )
+                ))
+        {
+            let target = if prev_pending
+                == Some(AudioFocusRequestType::AUDIO_FOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                && !self.voice_active
+            {
+                AudioFocusStateType::AUDIO_FOCUS_STATE_GAIN_TRANSIENT_GUIDANCE_ONLY
+            } else {
+                AudioFocusStateType::AUDIO_FOCUS_STATE_GAIN_TRANSIENT
+            };
+            notif.set_focus_state(target);
+            msg.truncate(2);
+            notif.write_to_vec(msg)?;
+            info!("audio_focus: upgraded HU GAIN_MEDIA_ONLY -> {target:?}");
+        }
+        Ok(())
+    }
+
+    fn poll(&mut self, now: Instant) -> Option<Vec<u8>> {
+        let (req, sent_at) = self.pending?;
+        if now.saturating_duration_since(sent_at) < AUDIO_FOCUS_TIMEOUT {
+            return None;
+        }
+        self.pending = None;
+        let state = match req {
+            AudioFocusRequestType::AUDIO_FOCUS_GAIN_TRANSIENT => {
+                AudioFocusStateType::AUDIO_FOCUS_STATE_GAIN_TRANSIENT
+            }
+            AudioFocusRequestType::AUDIO_FOCUS_GAIN_TRANSIENT_MAY_DUCK => {
+                AudioFocusStateType::AUDIO_FOCUS_STATE_GAIN_TRANSIENT_GUIDANCE_ONLY
+            }
+            _ => return None,
+        };
+        let mut notif = AudioFocusNotification::new();
+        notif.set_focus_state(state);
+        notif.set_unsolicited(false);
+        let mut out = AUDIO_FOCUS_NOTIF.to_be_bytes().to_vec();
+        notif.write_to_vec(&mut out).ok()?;
+        info!("audio_focus: HU silent for 250ms on {req:?}, granting {state:?}");
+        Some(out)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Stage {
@@ -204,6 +323,8 @@ impl Rewriter {
         dst: &mut Connection,
         out: &mut Vec<u8>,
         ov: &mut Overlay,
+        af: &mut AudioFocusFix,
+        mic: &mut MicBridge,
     ) -> Result<bool> {
         let first = h.flags & FIRST != 0;
         let mut e = match self.asm.entry(h.ch) {
@@ -220,7 +341,8 @@ impl Rewriter {
                 if first
                     && (h.ch == 0
                         || (ov.video == Some(h.ch) && h.flags & LAST == 0)
-                        || self.patcher.wants(h.ch)) =>
+                        || self.patcher.wants(h.ch)
+                        || mic.channel() == Some(h.ch)) =>
             {
                 // total is 0 on single-frame messages.
                 let max = match h.total as usize {
@@ -245,8 +367,19 @@ impl Rewriter {
             car_control(&msg, self.diag)?;
             // Before patching: what the car itself declares (e.g. an instrument cluster navigation channel)
             log_services(&msg);
+            af.on_car_ch0(&mut msg)?;
         }
         self.patcher.car_to_phone(h.ch, &mut msg)?;
+        if h.ch == 0
+            && msg.starts_with(&(MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16).to_be_bytes())
+        {
+            if let Ok(sdr) = ServiceDiscoveryResponse::parse_from_bytes(&msg[2..]) {
+                mic.on_sdr(&sdr);
+            }
+        }
+        if mic.channel() == Some(h.ch) {
+            mic.on_car(h.ch, &mut msg);
+        }
         if !ov.car(h.ch, &mut msg) {
             return Ok(true);
         }
@@ -439,6 +572,8 @@ fn pump(
     dst: &mut Side,
     mut rw: Option<&mut Rewriter>,
     ov: &mut Overlay,
+    af: &mut AudioFocusFix,
+    mic: &mut MicBridge,
     // Phone side: key binding requests that must not ask the car for the Navigation key
     mut unbind: Option<&mut Unbind>,
     plain: &mut Vec<u8>,
@@ -506,18 +641,31 @@ fn pump(
             Stage::Ready if dst.stage != Stage::Ready => break,
             Stage::Ready => {
                 let done = match rw.as_deref_mut() {
-                    Some(rw) => {
-                        rw.frame(h, payload, &mut src.tls, &mut dst.tls, &mut dst.out, ov)?
-                    }
+                    Some(rw) => rw.frame(
+                        h,
+                        payload,
+                        &mut src.tls,
+                        &mut dst.tls,
+                        &mut dst.out,
+                        ov,
+                        af,
+                        mic,
+                    )?,
                     None => false,
                 };
                 if !done {
                     plain.clear();
                     open(&mut src.tls, h.flags, payload, plain)?;
                     if rw.is_none() {
+                        if mic.channel() == Some(h.ch) && h.flags & (FIRST | LAST) == FIRST | LAST {
+                            mic.on_phone(h.ch, plain);
+                        }
                         if h.ch == 0 && h.flags & FIRST != 0 {
                             if let Some(id) = bye_id(plain) {
                                 src.bye = Some(id);
+                            }
+                            if h.flags & LAST != 0 {
+                                af.on_phone_ch0(plain, Instant::now());
                             }
                         }
                         let bind = match unbind.as_deref_mut() {
@@ -575,6 +723,7 @@ pub async fn run(
     opts: Opts,
     diag: bool,
     codec: Option<Box<dyn Codec>>,
+    mic_sink: Option<Box<dyn MicSink>>,
 ) -> Result<()> {
     if diag {
         diag::log_own_cert(certs);
@@ -589,22 +738,28 @@ pub async fn run(
     };
     let mut ov = Overlay::new(codec);
     ov.set_keep_screen(opts.keep_screen);
+    let mut af = AudioFocusFix::default();
+    let mut mic = MicBridge::new(opts.phone_mic, mic_sink);
     let mut plain = Vec::new();
     let mut unbind = Unbind::default();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut af_tick = tokio::time::interval(Duration::from_millis(25));
+    af_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // The car's own messages failed (protocol, TLS): it is not just gone
     let mut car_failed = false;
     let end: Result<()> = async {
         loop {
             let rd = [car.can_read(&phone), phone.can_read(&car)];
+            let fast_tick = af.has_pending();
             // Readiness futures borrow the sockets immutably and are cancel-safe; so is Notified.
-            let (timed, poll) = tokio::select! {
-                r = car.sock.readable(), if rd[0] => r.map(|_| (false, false))?,
-                r = phone.sock.readable(), if rd[1] => r.map(|_| (false, false))?,
-                r = car.sock.writable(), if car.pending() > 0 => r.map(|_| (false, false))?,
-                r = phone.sock.writable(), if phone.pending() > 0 => r.map(|_| (false, false))?,
-                _ = tick.tick() => (true, true),
-                _ = ov.woken() => (false, true),
+            let (timed, poll, check_af) = tokio::select! {
+                r = car.sock.readable(), if rd[0] => r.map(|_| (false, false, false))?,
+                r = phone.sock.readable(), if rd[1] => r.map(|_| (false, false, false))?,
+                r = car.sock.writable(), if car.pending() > 0 => r.map(|_| (false, false, false))?,
+                r = phone.sock.writable(), if phone.pending() > 0 => r.map(|_| (false, false, false))?,
+                _ = tick.tick() => (true, true, true),
+                _ = af_tick.tick(), if fast_tick => (false, false, true),
+                _ = ov.woken() => (false, true, false),
             };
             if timed {
                 let now = Instant::now();
@@ -640,6 +795,8 @@ pub async fn run(
                     &mut phone,
                     Some(&mut rw),
                     &mut ov,
+                    &mut af,
+                    &mut mic,
                     None,
                     &mut plain,
                     diag,
@@ -654,6 +811,8 @@ pub async fn run(
                     &mut car,
                     None,
                     &mut ov,
+                    &mut af,
+                    &mut mic,
                     Some(&mut unbind),
                     &mut plain,
                     diag,
@@ -665,6 +824,18 @@ pub async fn run(
                 })?;
                 if !(c || p) {
                     break;
+                }
+            }
+            if check_af {
+                if let Some(m) = af.poll(Instant::now()) {
+                    put(
+                        &mut phone.tls,
+                        &mut phone.out,
+                        0,
+                        ENCRYPTED | FIRST | LAST,
+                        0,
+                        &m,
+                    )?;
                 }
             }
             if poll {
@@ -1118,7 +1289,7 @@ mod tests {
         let (car_peer, car) = pair();
         let (phone_peer, phone) = pair();
         let proxy =
-            thread::spawn(move || crate::run(phone, car, &certs(), Opts::default(), false, None));
+            thread::spawn(move || crate::run(phone, car, &certs(), Opts::default(), false, None, None));
         let phone = thread::spawn(move || {
             let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
             assert_eq!(p.recv().1, VERSION_REQ);
@@ -1195,7 +1366,7 @@ mod tests {
         let (car_peer, car_sock) = pair();
         let (phone_peer, phone_sock) = pair();
         let proxy =
-            thread::spawn(move || crate::run(phone_sock, car_sock, &certs(), opts, false, None));
+            thread::spawn(move || crate::run(phone_sock, car_sock, &certs(), opts, false, None, None));
         let phone = thread::spawn(move || {
             let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
             assert_eq!(p.recv().1, VERSION_REQ);
@@ -1565,7 +1736,7 @@ mod tests {
     fn auth_failure(opts: Opts) {
         let (car_peer, car) = pair();
         let (phone_peer, phone) = pair();
-        let proxy = thread::spawn(move || crate::run(phone, car, &certs(), opts, false, None));
+        let proxy = thread::spawn(move || crate::run(phone, car, &certs(), opts, false, None, None));
         let phone = thread::spawn(move || {
             let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
             assert_eq!(p.recv().1, VERSION_REQ);
@@ -1602,6 +1773,8 @@ mod tests {
         };
         let (mut src, mut dst) = (tls::server(&certs())?, tls::client(&certs())?);
         let mut ov = Overlay::new(None);
+        let mut af = AudioFocusFix::default();
+        let mut mic = MicBridge::new(false, None);
         frames.iter().try_fold(false, |_, &(flags, total, len)| {
             let h = Header {
                 ch: 0,
@@ -1617,6 +1790,8 @@ mod tests {
                 &mut dst,
                 &mut Vec::new(),
                 &mut ov,
+                &mut af,
+                &mut mic,
             )
         })
     }
@@ -1647,7 +1822,8 @@ mod tests {
         let (car_peer, car) = pair();
         let (_phone_peer, phone) = pair();
         drop(car_peer);
-        let err = crate::run(phone, car, &certs(), Opts::default(), false, None).unwrap_err();
+        let err =
+            crate::run(phone, car, &certs(), Opts::default(), false, None, None).unwrap_err();
         assert_eq!(err.to_string(), "car disconnected during handshake");
     }
 
@@ -1656,10 +1832,125 @@ mod tests {
         let (car_peer, car) = pair();
         let (_phone_peer, phone) = pair();
         Peer::new(car_peer, tls::client(&certs()).unwrap()).send(0, FIRST | LAST, 0, VERSION_REQ);
-        let err = crate::run(phone, car, &certs(), Opts::default(), false, None).unwrap_err();
+        let err =
+            crate::run(phone, car, &certs(), Opts::default(), false, None, None).unwrap_err();
         assert_eq!(
             err.to_string(),
             "car disconnected: phone sent no version response"
+        );
+    }
+
+    fn af_req(req: AudioFocusRequestType) -> Vec<u8> {
+        let mut r = AudioFocusRequestNotification::new();
+        r.set_request(req);
+        let mut out = AUDIO_FOCUS_REQ.to_be_bytes().to_vec();
+        r.write_to_vec(&mut out).unwrap();
+        out
+    }
+
+    fn af_notif(state: AudioFocusStateType, unsolicited: bool) -> Vec<u8> {
+        let mut n = AudioFocusNotification::new();
+        n.set_focus_state(state);
+        n.set_unsolicited(unsolicited);
+        let mut out = AUDIO_FOCUS_NOTIF.to_be_bytes().to_vec();
+        n.write_to_vec(&mut out).unwrap();
+        out
+    }
+
+    fn voice_notif(status: VoiceSessionStatus) -> Vec<u8> {
+        let mut v = VoiceSessionNotification::new();
+        v.set_status(status);
+        let mut out = VOICE_SESSION.to_be_bytes().to_vec();
+        v.write_to_vec(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn audio_focus_upgrades_media_only_during_transient_request() {
+        let mut af = AudioFocusFix::default();
+        let t0 = Instant::now();
+        af.on_phone_ch0(
+            &af_req(AudioFocusRequestType::AUDIO_FOCUS_GAIN_TRANSIENT),
+            t0,
+        );
+        assert!(af.has_pending());
+
+        let mut car_reply = af_notif(AudioFocusStateType::AUDIO_FOCUS_STATE_GAIN_MEDIA_ONLY, false);
+        af.on_car_ch0(&mut car_reply).unwrap();
+        assert!(!af.has_pending());
+        let parsed = AudioFocusNotification::parse_from_bytes(&car_reply[2..]).unwrap();
+        assert_eq!(
+            parsed.focus_state(),
+            AudioFocusStateType::AUDIO_FOCUS_STATE_GAIN_TRANSIENT
+        );
+
+        af.on_phone_ch0(
+            &af_req(AudioFocusRequestType::AUDIO_FOCUS_GAIN_TRANSIENT_MAY_DUCK),
+            t0,
+        );
+        let mut car_reply2 =
+            af_notif(AudioFocusStateType::AUDIO_FOCUS_STATE_GAIN_MEDIA_ONLY, false);
+        af.on_car_ch0(&mut car_reply2).unwrap();
+        let parsed2 = AudioFocusNotification::parse_from_bytes(&car_reply2[2..]).unwrap();
+        assert_eq!(
+            parsed2.focus_state(),
+            AudioFocusStateType::AUDIO_FOCUS_STATE_GAIN_TRANSIENT_GUIDANCE_ONLY
+        );
+    }
+
+    #[test]
+    fn audio_focus_upgrades_media_only_during_voice_session() {
+        let mut af = AudioFocusFix::default();
+        let t0 = Instant::now();
+        af.on_phone_ch0(&voice_notif(VoiceSessionStatus::VOICE_SESSION_START), t0);
+        let mut car_reply = af_notif(AudioFocusStateType::AUDIO_FOCUS_STATE_GAIN_MEDIA_ONLY, false);
+        af.on_car_ch0(&mut car_reply).unwrap();
+        let parsed = AudioFocusNotification::parse_from_bytes(&car_reply[2..]).unwrap();
+        assert_eq!(
+            parsed.focus_state(),
+            AudioFocusStateType::AUDIO_FOCUS_STATE_GAIN_TRANSIENT
+        );
+
+        af.on_phone_ch0(&voice_notif(VoiceSessionStatus::VOICE_SESSION_END), t0);
+        let mut car_reply2 =
+            af_notif(AudioFocusStateType::AUDIO_FOCUS_STATE_GAIN_MEDIA_ONLY, false);
+        af.on_car_ch0(&mut car_reply2).unwrap();
+        let parsed2 = AudioFocusNotification::parse_from_bytes(&car_reply2[2..]).unwrap();
+        assert_eq!(
+            parsed2.focus_state(),
+            AudioFocusStateType::AUDIO_FOCUS_STATE_GAIN_MEDIA_ONLY
+        );
+    }
+
+    #[test]
+    fn audio_focus_synthesizes_grant_after_250ms_timeout_and_preserves_car_loss() {
+        let mut af = AudioFocusFix::default();
+        let t0 = Instant::now();
+        af.on_phone_ch0(
+            &af_req(AudioFocusRequestType::AUDIO_FOCUS_GAIN_TRANSIENT),
+            t0,
+        );
+        assert!(af.poll(t0 + Duration::from_millis(200)).is_none());
+        let synth = af.poll(t0 + AUDIO_FOCUS_TIMEOUT).unwrap();
+        assert!(!af.has_pending());
+        let parsed = AudioFocusNotification::parse_from_bytes(&synth[2..]).unwrap();
+        assert_eq!(
+            parsed.focus_state(),
+            AudioFocusStateType::AUDIO_FOCUS_STATE_GAIN_TRANSIENT
+        );
+        assert!(!parsed.unsolicited());
+
+        af.on_phone_ch0(
+            &af_req(AudioFocusRequestType::AUDIO_FOCUS_GAIN_TRANSIENT),
+            t0,
+        );
+        let mut loss = af_notif(AudioFocusStateType::AUDIO_FOCUS_STATE_LOSS, false);
+        af.on_car_ch0(&mut loss).unwrap();
+        assert!(!af.has_pending());
+        let parsed_loss = AudioFocusNotification::parse_from_bytes(&loss[2..]).unwrap();
+        assert_eq!(
+            parsed_loss.focus_state(),
+            AudioFocusStateType::AUDIO_FOCUS_STATE_LOSS
         );
     }
 }

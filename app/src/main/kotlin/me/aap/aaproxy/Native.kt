@@ -8,6 +8,7 @@ object Native {
     const val FLAG_DEVELOPER_MODE = 4
     const val FLAG_LEAVE_TO_MAP = 8
     const val FLAG_KEEP_SCREEN = 16
+    const val FLAG_PHONE_MIC = 32
     const val OUT_KEY = 1
     const val OUT_CONFIG = 2
     const val OUT_FAILED = 4
@@ -42,5 +43,12 @@ object Native {
         len: Int,
         ptsUs: Long,
         flags: Int,
+    )
+
+    /** Pushes one 16-bit LE PCM chunk from PhoneMic's direct buffer into the native ring buffer. */
+    @JvmStatic
+    external fun micPcm(
+        buf: ByteBuffer,
+        len: Int,
     )
 }

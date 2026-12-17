@@ -6,6 +6,7 @@ include!(concat!(env!("OUT_DIR"), "/protos/mod.rs"));
 mod diag;
 mod frame;
 mod h264;
+pub mod mic;
 #[cfg(target_os = "android")]
 mod jni;
 pub mod overlay;
@@ -30,10 +31,11 @@ pub fn run(
     opts: Opts,
     diag: bool,
     codec: Option<Box<dyn overlay::Codec>>,
+    mic: Option<Box<dyn mic::MicSink>>,
 ) -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .build()?
-        .block_on(proxy::run(phone, car, cert_dir, opts, diag, codec))
+        .block_on(proxy::run(phone, car, cert_dir, opts, diag, codec, mic))
 }

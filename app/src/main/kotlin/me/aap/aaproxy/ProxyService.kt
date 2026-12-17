@@ -117,6 +117,7 @@ class ProxyService : Service() {
         super.onCreate()
         Diag.update(this)
         Overlay.app = application
+        PhoneMic.app = application
         registerReceiver(
             Overlay.receiver,
             IntentFilter(Overlay.ACTION),
@@ -132,7 +133,22 @@ class ProxyService : Service() {
         startId: Int,
     ): Int {
         nm.createNotificationChannel(NotificationChannel("proxy", "Proxy", NotificationManager.IMPORTANCE_LOW))
-        startForeground(1, notification(_status.value), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        val baseType = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        val fgsType =
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
+                Prefs(this).phoneMic
+            ) {
+                baseType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                baseType
+            }
+        try {
+            startForeground(1, notification(_status.value), fgsType)
+        } catch (e: Exception) {
+            if (fgsType == baseType) throw e
+            Log.w(TAG, "Microphone FGS type refused, falling back to connectedDevice", e)
+            startForeground(1, notification(_status.value), baseType)
+        }
         if (intent?.action == ACTION_ABSENT) {
             linkUp = 0L
             // A test session does not use the car: its Bluetooth coming and going must not stop it
@@ -163,6 +179,7 @@ class ProxyService : Service() {
     override fun onDestroy() {
         handler.removeCallbacks(stopSoon)
         unregisterReceiver(Overlay.receiver)
+        PhoneMic.stop()
         Overlay.hide()
         Overlay.broadcast(this, Intent(Overlay.ACTION_STOPPED))
         synchronized(open) { stop.countDown() }
@@ -280,6 +297,7 @@ class ProxyService : Service() {
                         // A grace elapsing between here and run()'s exit would replace the error status with "Stopped"
                         handler.removeCallbacks(stopSoon)
                         active = false
+                        PhoneMic.stop()
                         closeAll(boot, wifi)
                     }
                 // A used-up server accepts but never answers
