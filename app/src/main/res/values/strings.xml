@@ -71,6 +71,11 @@
 	<string name="update_notification">AA Proxy update</string>
 	<string name="update_proxy_running">stop the proxy first</string>
 	<string name="update_failed">Update failed: %1$s</string>
+	<string name="hus_channel">Head unit server</string>
+	<string name="hus_down">Android Auto head unit server is not running</string>
+	<string name="hus_down_action">In Android Auto settings, open the menu and choose “Start head unit server”.</string>
+	<string name="aa_settings">Open Android Auto settings</string>
+	<string name="aa_unavailable">Could not open Android Auto settings. Check that Android Auto is installed and enabled.</string>
 
 	<string name="help">Tips</string>
 	<string name="tip_bt">Bluetooth and Wi-Fi must be turned on, and the car must be paired with the phone beforehand.</string>

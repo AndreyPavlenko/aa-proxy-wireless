@@ -9,6 +9,7 @@ import android.companion.AssociationRequest
 import android.companion.BluetoothDeviceFilter
 import android.companion.CompanionDeviceManager
 import android.companion.ObservingDevicePresenceRequest
+import android.content.ActivityNotFoundException
 import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.os.Build.VERSION.SDK_INT
@@ -34,6 +35,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -45,6 +47,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -381,6 +384,31 @@ class MainActivity : ComponentActivity() {
 
 	@Composable
 	private fun Status(carName: String?) {
+		val husDown by ProxyService.husDown.collectAsState()
+		if (husDown) {
+			var dismissed by remember { mutableStateOf(false) }
+			var unavailable by remember { mutableStateOf(false) }
+			if (!dismissed) AlertDialog(
+				onDismissRequest = { dismissed = true },
+				title = { Text(stringResource(R.string.hus_down)) },
+				text = { Text(stringResource(if (unavailable) R.string.aa_unavailable else R.string.hus_down_action)) },
+				confirmButton = {
+					if (!unavailable) TextButton({
+						try {
+							startActivity(ProxyService.aaSettings())
+							dismissed = true
+						} catch (_: ActivityNotFoundException) {
+							unavailable = true
+						} catch (_: SecurityException) {
+							unavailable = true
+						}
+					}) { Text(stringResource(R.string.aa_settings)) }
+				},
+				dismissButton = {
+					TextButton({ dismissed = true }) { Text(stringResource(android.R.string.cancel)) }
+				}
+			)
+		}
 		val running by ProxyService.running.collectAsState()
 		val status by ProxyService.status.collectAsState()
 		val c = MaterialTheme.colorScheme

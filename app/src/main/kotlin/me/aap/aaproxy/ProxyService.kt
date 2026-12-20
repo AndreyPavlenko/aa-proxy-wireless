@@ -46,16 +46,27 @@ class ProxyService : Service() {
 		// that drop makes the phone re-page too; the pages collide (CONTROLLER_BUSY) and the next link
 		// carries no L2CAP at all until Bluetooth is restarted. So RFCOMM waits for a link this old.
 		private const val SETTLE_MS = 3_000L
+
+		// A session ending this fast on the phone side is usually a Gearhead :projection crash at startup
+		private const val EARLY_DROP_MS = 5_000L
 		private const val ACTION_ABSENT = "me.aap.aaproxy.ABSENT"
 
 		// One session against a test head unit at host:port (EXTRA_TARGET), skipping Bluetooth and Wi-Fi
 		private const val ACTION_TEST = "me.aap.aaproxy.TEST"
 		private const val EXTRA_TARGET = "target"
+
+		// 1 is the foreground notification; 2 is Updater.NOTIFICATION
+		private const val HUS_NOTIFICATION = 3
 		private val _status = MutableStateFlow("Stopped")
 		private val _running = MutableStateFlow(false)
+		private val _husDown = MutableStateFlow(false)
+		val husDown: StateFlow<Boolean> = _husDown
 		private var session: Thread? = null
 		val status: StateFlow<String> = _status
 		val running: StateFlow<Boolean> = _running
+
+		fun aaSettings() = Intent("com.google.android.projection.gearhead.SETTINGS")
+			.setPackage("com.google.android.projection.gearhead")
 
 		fun start(ctx: Context) {
 			ctx.startForegroundService(Intent(ctx, ProxyService::class.java))
@@ -85,6 +96,9 @@ class ProxyService : Service() {
 
 	// Session thread only: the car Wi-Fi kept joined along with boot
 	private var wifi: CarWifi? = null
+
+	// Session thread only: endpoint of the active bootstrap, kept for one TCP-only retry after an early drop
+	private var endpoint: CarEndpoint? = null
 
 	// host:port of a test head unit for this instance's session; null for the car
 	@Volatile private var test: String? = null
@@ -159,6 +173,8 @@ class ProxyService : Service() {
 		Overlay.hide()
 		Overlay.broadcast(this, Intent(Overlay.ACTION_STOPPED))
 		synchronized(open) { stop.countDown() }
+		_husDown.value = false
+		nm.cancel(HUS_NOTIFICATION)
 		closeAll()
 		super.onDestroy()
 	}
@@ -182,6 +198,32 @@ class ProxyService : Service() {
 		Log.i(TAG, "Status: $s")
 		_status.value = s
 		synchronized(open) { if (!stopped) nm.notify(1, notification(s)) }
+	}
+
+	// Session thread only: whether the "head unit server is not running" alert is shown
+	// Android kills the idle server's process; without the alert the session waits silently until the car gives up
+	private fun husAlert(down: Boolean) {
+		synchronized(open) {
+			if (stopped || down == _husDown.value) return
+			_husDown.value = down
+			if (!down) return nm.cancel(HUS_NOTIFICATION)
+		}
+		nm.createNotificationChannel(
+			NotificationChannel("hus", getString(R.string.hus_channel), NotificationManager.IMPORTANCE_HIGH)
+		)
+		val action = getString(R.string.hus_down_action)
+		val n =
+			Notification
+				.Builder(this, "hus")
+				.setSmallIcon(R.drawable.ic_notification)
+				.setContentTitle(getString(R.string.hus_down))
+				.setContentText(action)
+				.setStyle(Notification.BigTextStyle().bigText(action))
+				.setAutoCancel(true)
+				.setContentIntent(
+					PendingIntent.getActivity(this, 1, aaSettings(), PendingIntent.FLAG_IMMUTABLE)
+				).build()
+		synchronized(open) { if (!stopped) nm.notify(HUS_NOTIFICATION, n) }
 	}
 
 	private fun <T : Closeable> track(c: T): T {
@@ -243,13 +285,15 @@ class ProxyService : Service() {
 		wake.acquire()
 		try {
 			var attempt = 1
+			var next: Pair<Socket, Socket>? = null
 			while (true) {
 				val (phone, car) =
-					try {
+					next?.also { next = null } ?: try {
 						if (device == null) connectTest(target!!) else connect(device)
 					} catch (e: IOException) {
 						boot = null
 						wifi = null
+						endpoint = null
 						closeAll()
 						if (stopped) return
 						Log.w(TAG, "Attempt $attempt failed", e)
@@ -257,6 +301,7 @@ class ProxyService : Service() {
 						if (attempt++ == ATTEMPTS || stop.await(5, TimeUnit.SECONDS)) return
 						continue
 					}
+				val started = SystemClock.elapsedRealtime()
 				val err =
 					try {
 						active = true
@@ -278,6 +323,7 @@ class ProxyService : Service() {
 						active = false
 						closeAll(boot, wifi)
 					}
+				val ranMs = SystemClock.elapsedRealtime() - started
 				// A used-up server accepts but never answers
 				val stale =
 					err != null && (
@@ -291,9 +337,39 @@ class ProxyService : Service() {
 				// earlier consumes the server's single session. No wait if already absent: stopSoon could fire in it and
 				// replace the error status with "Stopped".
 				if (stale || target != null || linkUp == 0L || stop.await(2, TimeUnit.SECONDS) || linkUp == 0L) return
+				// After an early phone drop, retry TCP on the existing car Wi-Fi once before tearing down for RFCOMM
+				val ep = endpoint
+				if (boot?.restartRequested != true && ep != null &&
+					ranMs < EARLY_DROP_MS && (err == null || err.startsWith("phone:"))
+				) {
+					endpoint = null
+					val w = wifi
+					val net = w?.joined(ep.wifi)
+					if (w != null && net != null) {
+						status("Reconnecting to head unit")
+						next =
+							try {
+								val retryCar = track(w.connectTcp(net, ep.ip, ep.port, 3_000))
+								headUnitServer() to retryCar
+							} catch (e: IOException) {
+								closeAll(boot, wifi)
+								if (stopped) return
+								Log.w(TAG, "Car TCP retry failed after ${ranMs}ms", e)
+								null
+							}
+						if (next != null) {
+							Log.i(TAG, "Reconnected car TCP after ${ranMs}ms")
+							attempt = 1
+							continue
+						}
+					}
+				}
 				// After the wait: WifiStartRequest may arrive shortly after the reset
 				boot = boot?.takeIf { it.restartRequested }
-				if (boot == null) wifi = null
+				if (boot == null) {
+					wifi = null
+					endpoint = null
+				}
 				closeAll(boot, wifi)
 				attempt = 1
 			}
@@ -306,6 +382,14 @@ class ProxyService : Service() {
 	@RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
 	private fun connect(device: BluetoothDevice): Pair<Socket, Socket> {
 		val resume = boot != null
+		// Before the car bootstrap, so the server can be started while it runs. Bind, not connect: an accepted
+		// connection uses up the server's session; the bind fails only while the server listens on *:5277.
+		if (!resume) {
+			husAlert(
+				runCatching { Socket().use { it.bind(InetSocketAddress(InetAddress.getLoopbackAddress(), 5277)) } }
+					.isSuccess
+			)
+		}
 		val bootstrap =
 			boot ?: track(CarBootstrap(device) { linkUp != 0L && SystemClock.elapsedRealtime() - linkUp >= SETTLE_MS })
 		boot = bootstrap
@@ -317,6 +401,7 @@ class ProxyService : Service() {
 			}
 		}
 		val ep = if (resume) bootstrap.endpoint() else bootstrap.start()
+		endpoint = ep
 		val old = wifi
 		val joined = old?.joined(ep.wifi)
 		var car: Socket? = null
@@ -362,7 +447,9 @@ class ProxyService : Service() {
 		while (true) {
 			try {
 				return track(Socket(InetAddress.getLoopbackAddress(), 5277).apply { tcpNoDelay = true })
+					.also { husAlert(false) }
 			} catch (_: ConnectException) {
+				husAlert(true)
 				if (stop.await(1, TimeUnit.SECONDS)) throw IOException("Stopped")
 			}
 		}
