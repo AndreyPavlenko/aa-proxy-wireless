@@ -58,6 +58,10 @@ object Overlay {
 	@Volatile
 	private var tc: Transcoder? = null
 
+	// Set by the session: the receiver of the navigation channel's messages, independent of video
+	@Volatile
+	internal var nav: NavReceiver? = null
+
 	val receiver =
 		object : BroadcastReceiver() {
 			override fun onReceive(ctx: Context, intent: Intent) {
@@ -195,6 +199,21 @@ object Overlay {
 			.forEach {
 				ctx.sendBroadcast(Intent(intent).setPackage(it), PERMISSION)
 			}
+	}
+
+	/** Session thread: one navigation message, its body without the id; a null body resets ([NavReceiver.offer]). */
+	@Suppress("unused") // JNI upcall
+	@JvmStatic
+	fun nav(
+		id: Int,
+		body: ByteArray?
+	) {
+		val r = nav ?: return
+		r.deliver(id, body)?.let {
+			// No message text: it may carry navigation data
+			Log.e(TAG, "Navigation receiver failed: ${it.javaClass.name}")
+			nav = null
+		}
 	}
 
 	@JvmStatic

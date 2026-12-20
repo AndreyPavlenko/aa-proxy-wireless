@@ -9,6 +9,8 @@ fn main() {
         .includes(["protos"])
         .input("protos/protos.proto")
         .input("protos/ev.proto")
+        // Navigation channel messages: the core uses their ids, the app parses them
+        .input("protos/nav_events.proto")
         .cargo_out_dir("protos")
         .run_from_script();
 }

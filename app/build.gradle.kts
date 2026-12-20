@@ -1,10 +1,12 @@
 import com.android.build.api.variant.HostTestBuilder
 import java.util.Properties
+import org.gradle.api.file.SourceDirectorySet
 
 plugins {
 	alias(libs.plugins.androidApplication)
 	alias(libs.plugins.composeMultiplatform)
 	alias(libs.plugins.composeCompiler)
+	alias(libs.plugins.protobuf)
 }
 
 val localProps =
@@ -79,6 +81,17 @@ android {
 
 	// Compose Preview packages resources through unit tests
 	testOptions.unitTests.isIncludeAndroidResources = true
+
+	// protobuf-javalite's own .proto files and descriptors: not used at run time
+	packaging.resources.excludes += listOf("google/protobuf/*.proto", "core/java_features_proto-descriptor-set.proto.bin")
+
+	// The app parses only the navigation channel's messages; the other messages are the core's
+	sourceSets.named("main") {
+		(this as ExtensionAware).extensions.configure<SourceDirectorySet>("proto") {
+			srcDir(rootProject.file("core/protos"))
+			include("nav_events.proto")
+		}
+	}
 }
 
 /** Packages the TLS certificates as `assets/certs/<name>.pem`. */
@@ -120,6 +133,13 @@ androidComponents {
 kotlin {
 	compilerOptions {
 		jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+	}
+}
+
+protobuf {
+	protoc { artifact = libs.protobuf.protoc.get().toString() }
+	generateProtoTasks {
+		all().configureEach { builtins { create("java") { option("lite") } } }
 	}
 }
 
@@ -178,4 +198,6 @@ dependencies {
 	implementation(libs.compose.foundation)
 	implementation(libs.compose.material3)
 	implementation(libs.compose.ui)
+	implementation(libs.protobuf.javalite)
+	testImplementation(libs.junit)
 }

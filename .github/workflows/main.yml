@@ -121,9 +121,9 @@ jobs:
             printf 'aa.certs.dir=%s\n' "${dir//\\/\\\\}"
           } > local.properties
 
-      - name: Build APK
+      - name: Test app and build APK
         # The build cache would store the bundled private keys in the shared Gradle cache
-        run: ./gradlew --no-build-cache :app:assembleRelease
+        run: ./gradlew --no-build-cache :app:testDebugUnitTest :app:assembleRelease
 
       - name: Remove signing configuration
         if: always()

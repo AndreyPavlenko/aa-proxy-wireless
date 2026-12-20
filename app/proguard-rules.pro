@@ -4,4 +4,10 @@
     public static void input(java.nio.ByteBuffer, long, boolean);
     public static void stop();
     public static void screen(int, int, int, int, int, int, int);
+    public static void nav(int, byte[]);
+}
+
+# Protobuf Lite finds message fields by name
+-keepclassmembers class * extends com.google.protobuf.GeneratedMessageLite {
+    <fields>;
 }
