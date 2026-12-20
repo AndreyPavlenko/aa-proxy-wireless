@@ -42,6 +42,7 @@ class Prefs(ctx: Context) {
 	// While the car shows its own screen (reverse camera), keep it from the phone: a full-screen app (Fermata) plays on
 	var keepScreen by flag()
 	var leaveToMap by flag(true)
+	var navHud by flag()
 	var diag by flag()
 	var autoUpdate by flag()
 
@@ -51,7 +52,9 @@ class Prefs(ctx: Context) {
 				(if (videoInMotion) Native.FLAG_VIDEO_IN_MOTION else 0) or
 				(if (developerMode) Native.FLAG_DEVELOPER_MODE else 0) or
 				(if (keepScreen) Native.FLAG_KEEP_SCREEN else 0) or
-				(if (leaveToMap) Native.FLAG_LEAVE_TO_MAP else 0)
+				(if (leaveToMap) Native.FLAG_LEAVE_TO_MAP else 0) or
+				// Only logged: of no use without detailed logging
+				(if (navHud && diag) Native.FLAG_NAV_HUD else 0)
 
 	private fun flag(default: Boolean = false) = object : ReadWriteProperty<Any?, Boolean> {
 		override fun getValue(thisRef: Any?, property: KProperty<*>) = sp.getBoolean(property.name, default)

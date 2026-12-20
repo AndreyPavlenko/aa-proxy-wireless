@@ -44,6 +44,8 @@
 	<string name="leave_to_map_desc">When the car disappears mid-session, the proxy presses the car\'s Navigation key before ending the session. If a session ends while a full-screen app (such as Fermata) is on the car screen, Android Auto fails the next connection, which then succeeds only on the second attempt. For this the proxy tells Android Auto that the car has a Navigation key.</string>
 	<string name="changes_hint">Changes take effect the next time the proxy connects to the car.</string>
 
+	<string name="nav_log">Read turn-by-turn data (log only)</string>
+	<string name="nav_log_desc">Tells Android Auto that the car has an instrument cluster, so navigation apps send turn-by-turn data to it, and writes that data to the detailed log. Works only with Detailed logging on; nothing reaches the car and nothing is shown on its screen. Not done when the car has an instrument cluster channel of its own.</string>
 	<string name="test_hu">Test head unit (host:port)</string>
 	<string name="test_hu_desc">For development: one session against a head unit emulator instead of the car, without Bluetooth and Wi-Fi (see README, Testing without a car).</string>
 	<string name="test_start">Start test session</string>
