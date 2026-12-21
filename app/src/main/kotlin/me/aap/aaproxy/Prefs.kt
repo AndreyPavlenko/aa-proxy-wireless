@@ -42,6 +42,7 @@ class Prefs(ctx: Context) {
 	// While the car shows its own screen (reverse camera), keep it from the phone: a full-screen app (Fermata) plays on
 	var keepScreen by flag()
 	var leaveToMap by flag(true)
+	var phoneMic by flag()
 	var navHud by flag()
 	var diag by flag()
 	var autoUpdate by flag()

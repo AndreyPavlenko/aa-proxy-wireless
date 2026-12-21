@@ -2,6 +2,7 @@
 // Ported from aa-proxy-rs mitm.rs proxy() (Copyright (C) Mariusz Białończyk and aa-proxy-rs contributors), GPL-2.0-only.
 
 use crate::frame::{self, Header, ENCRYPTED, FIRST, LAST, MASK};
+use crate::mic::{MicBridge, MicSink};
 use crate::nav::{Nav, NavSink};
 use crate::overlay::{Codec, Overlay};
 use crate::patch::{log_services, Opts, Patcher};
@@ -215,6 +216,7 @@ impl Rewriter {
         out: &mut Vec<u8>,
         ov: &mut Overlay,
         rs: &mut Resume,
+        mic: &mut MicBridge,
     ) -> Result<bool> {
         let first = h.flags & FIRST != 0;
         let mut e = match self.asm.entry(h.ch) {
@@ -231,7 +233,8 @@ impl Rewriter {
                 if first
                     && (h.ch == 0
                         || (ov.video == Some(h.ch) && h.flags & LAST == 0)
-                        || self.patcher.wants(h.ch)) =>
+                        || self.patcher.wants(h.ch)
+                        || mic.channel() == Some(h.ch)) =>
             {
                 // total is 0 on single-frame messages.
                 let max = match h.total as usize {
@@ -266,8 +269,14 @@ impl Rewriter {
         self.patcher.car_to_phone(h.ch, &mut msg)?;
         if h.ch == 0 {
             rs.control(flags, &msg);
+            if let Some(cfg) = self.patcher.mic() {
+                mic.configure(cfg);
+            }
         } else {
             rs.opened(h.ch, flags, &msg);
+            if mic.channel() == Some(h.ch) {
+                mic.on_car(h.ch, &mut msg);
+            }
         }
         if !ov.car(h.ch, &mut msg) {
             return Ok(true);
@@ -475,6 +484,7 @@ fn pump(
     dst: &mut Side,
     mut rw: Option<&mut Rewriter>,
     ov: &mut Overlay,
+    mic: &mut MicBridge,
     // Phone side: the proxy's own navigation status channel, answered here and never relayed to the car
     mut nav: Option<&mut Nav>,
     // Phone side: key binding requests that must not ask the car for the Navigation key
@@ -562,6 +572,7 @@ fn pump(
                                 &mut dst.out,
                                 ov,
                                 rs,
+                                mic,
                             )?
                     }
                     None => false,
@@ -597,6 +608,9 @@ fn pump(
                                 pos += h.hlen + h.len;
                                 continue;
                             }
+                        }
+                        if mic.channel() == Some(h.ch) && h.flags & (FIRST | LAST) == FIRST | LAST {
+                            mic.on_phone(h.ch, plain);
                         }
                         if h.ch == 0 && h.flags & FIRST != 0 {
                             if let Some(id) = bye_id(plain) {
@@ -665,6 +679,7 @@ pub async fn run(
     diag: bool,
     codec: Option<Box<dyn Codec>>,
     nav: Option<Box<dyn NavSink>>,
+    mic_sink: Option<Box<dyn MicSink>>,
 ) -> Result<()> {
     let mut nav = Nav::new(nav);
     if opts.nav_hud && !nav.available() {
@@ -673,6 +688,7 @@ pub async fn run(
     // Declared only with a receiver for its messages
     let opts = Opts {
         nav_hud: opts.nav_hud && nav.available(),
+        phone_mic: opts.phone_mic && mic_sink.is_some(),
         ..opts
     };
     if diag {
@@ -688,6 +704,7 @@ pub async fn run(
     };
     let mut ov = Overlay::new(codec);
     ov.set_keep_screen(opts.keep_screen);
+    let mut mic = MicBridge::new(opts.phone_mic, mic_sink);
     let mut plain = Vec::new();
     let mut unbind = Unbind::default();
     let mut rs = Resume::default();
@@ -756,6 +773,7 @@ pub async fn run(
                         &mut phone,
                         Some(&mut rw),
                         &mut ov,
+                        &mut mic,
                         None,
                         None,
                         &mut rs,
@@ -774,6 +792,7 @@ pub async fn run(
                         &mut car,
                         None,
                         &mut ov,
+                        &mut mic,
                         Some(&mut nav),
                         Some(&mut unbind),
                         &mut rs,
@@ -832,6 +851,8 @@ pub async fn run(
         }
         let Ok(addr) = &addr else { break end };
         info!("phone lost, keeping the car for Android Auto's restart");
+        // Stop any active phone mic capture immediately while waiting for Android Auto to reconnect
+        mic.restart();
         // A server still alive may wait for this before it takes the next connection
         let _ = phone.sock.shutdown().await;
         match restart(*addr, &mut car, &mut rs, certs, &mut plain).await {
@@ -1373,7 +1394,16 @@ mod tests {
         let (car_peer, car) = pair();
         let (phone_peer, phone) = pair();
         let proxy = thread::spawn(move || {
-            crate::run(phone, car, &certs(), Opts::default(), false, None, None)
+            crate::run(
+                phone,
+                car,
+                &certs(),
+                Opts::default(),
+                false,
+                None,
+                None,
+                None,
+            )
         });
         let phone = thread::spawn(move || {
             let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
@@ -1461,7 +1491,7 @@ mod tests {
         let (car_peer, car_sock) = pair();
         let (phone_peer, phone_sock) = pair();
         let proxy = thread::spawn(move || {
-            crate::run(phone_sock, car_sock, &certs(), opts, false, None, nav)
+            crate::run(phone_sock, car_sock, &certs(), opts, false, None, nav, None)
         });
         let phone = thread::spawn(move || phone(&mut Peer::phone(phone_peer)));
         let mut c = Peer::car(car_peer);
@@ -1816,6 +1846,7 @@ mod tests {
                 false,
                 None,
                 None,
+                None,
             )
         });
         let phone = thread::spawn(move || phone(server));
@@ -2119,7 +2150,7 @@ mod tests {
         let (car_peer, car) = pair();
         let (phone_peer, phone) = pair();
         let proxy =
-            thread::spawn(move || crate::run(phone, car, &certs(), opts, false, None, None));
+            thread::spawn(move || crate::run(phone, car, &certs(), opts, false, None, None, None));
         let phone = thread::spawn(move || {
             let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
             assert_eq!(p.recv().1, VERSION_REQ);
@@ -2156,6 +2187,7 @@ mod tests {
         };
         let (mut src, mut dst) = (tls::server(&certs())?, tls::client(&certs())?);
         let mut ov = Overlay::new(None);
+        let mut mic = MicBridge::new(false, None);
         frames.iter().try_fold(false, |_, &(flags, total, len)| {
             let h = Header {
                 ch: 0,
@@ -2172,6 +2204,7 @@ mod tests {
                 &mut Vec::new(),
                 &mut ov,
                 &mut Resume::default(),
+                &mut mic,
             )
         })
     }
@@ -2202,7 +2235,17 @@ mod tests {
         let (car_peer, car) = pair();
         let (_phone_peer, phone) = pair();
         drop(car_peer);
-        let err = crate::run(phone, car, &certs(), Opts::default(), false, None, None).unwrap_err();
+        let err = crate::run(
+            phone,
+            car,
+            &certs(),
+            Opts::default(),
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(err.to_string(), "car disconnected during handshake");
     }
 
@@ -2211,7 +2254,17 @@ mod tests {
         let (car_peer, car) = pair();
         let (_phone_peer, phone) = pair();
         Peer::new(car_peer, tls::client(&certs()).unwrap()).send(0, FIRST | LAST, 0, VERSION_REQ);
-        let err = crate::run(phone, car, &certs(), Opts::default(), false, None, None).unwrap_err();
+        let err = crate::run(
+            phone,
+            car,
+            &certs(),
+            Opts::default(),
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(
             err.to_string(),
             "car disconnected: phone sent no version response"

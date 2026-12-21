@@ -20,6 +20,8 @@ pub const FLAG_LEAVE_TO_MAP: i32 = 8;
 pub const FLAG_KEEP_SCREEN: i32 = 16;
 /// Declare a navigation status (instrument cluster) channel to the phone on the car's behalf, for turn-by-turn data (`nav`).
 pub const FLAG_NAV_HUD: i32 = 32;
+/// Bridge phone microphone PCM into Android Auto's audio input channel instead of the head unit's mic (`mic`).
+pub const FLAG_PHONE_MIC: i32 = 64;
 
 const DHU_MAKE: &str = "Google";
 const DHU_MODEL: &str = "Desktop Head Unit";
@@ -37,6 +39,8 @@ pub struct Opts {
     pub leave_to_map: bool,
     /// Declare a navigation status channel to the phone ([`FLAG_NAV_HUD`]).
     pub nav_hud: bool,
+    /// Bridge phone microphone PCM into Android Auto's audio input channel ([`FLAG_PHONE_MIC`]).
+    pub phone_mic: bool,
 }
 
 impl Opts {
@@ -50,6 +54,7 @@ impl Opts {
             keep_screen: flags & FLAG_KEEP_SCREEN != 0,
             leave_to_map: flags & FLAG_LEAVE_TO_MAP != 0,
             nav_hud: flags & FLAG_NAV_HUD != 0,
+            phone_mic: flags & FLAG_PHONE_MIC != 0,
         }
     }
 }
@@ -63,6 +68,8 @@ pub struct Patcher {
     nav_key_added: bool,
     /// The navigation status channel declared to the phone ([`FLAG_NAV_HUD`]).
     hud: Option<u8>,
+    /// The car's PCM microphone channel and format, discovered when [`FLAG_PHONE_MIC`] is enabled.
+    mic: Option<crate::mic::MicConfig>,
 }
 
 impl Patcher {
@@ -73,7 +80,13 @@ impl Patcher {
             input: None,
             nav_key_added: false,
             hud: None,
+            mic: None,
         }
+    }
+
+    /// The car's PCM microphone config, once the car's ServiceDiscoveryResponse has passed.
+    pub fn mic(&self) -> Option<crate::mic::MicConfig> {
+        self.mic
     }
 
     /// The navigation status channel declared to the phone, once the car's ServiceDiscoveryResponse has passed.
@@ -103,6 +116,7 @@ impl Patcher {
                     || o.developer_mode
                     || o.leave_to_map
                     || o.nav_hud
+                    || o.phone_mic
             }
             ch => self.sensor == Some(ch),
         }
@@ -119,10 +133,11 @@ impl Patcher {
         let id = u16::from_be_bytes(id);
         match channel {
             0 if id == MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16 => {
-                let (opts, sensor, hud, input, added_key) = (
+                let (opts, sensor, hud, mic, input, added_key) = (
                     self.opts,
                     &mut self.sensor,
                     &mut self.hud,
+                    &mut self.mic,
                     &mut self.input,
                     &mut self.nav_key_added,
                 );
@@ -137,6 +152,9 @@ impl Patcher {
                     if opts.nav_hud {
                         *hud = crate::nav::declare(sdr);
                         changed |= hud.is_some();
+                    }
+                    if opts.phone_mic {
+                        *mic = crate::mic::discover_sdr(sdr);
                     }
                     changed
                 })
@@ -560,6 +578,7 @@ mod tests {
         );
         assert!(Opts::from_flags(0, FLAG_KEEP_SCREEN).keep_screen);
         assert!(Opts::from_flags(0, FLAG_NAV_HUD).nav_hud);
+        assert!(Opts::from_flags(0, FLAG_PHONE_MIC).phone_mic);
     }
 
     #[test]
