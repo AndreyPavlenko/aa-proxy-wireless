@@ -389,26 +389,30 @@ class MainActivity : ComponentActivity() {
 		if (husDown) {
 			var dismissed by remember { mutableStateOf(false) }
 			var unavailable by remember { mutableStateOf(false) }
-			if (!dismissed) AlertDialog(
-				onDismissRequest = { dismissed = true },
-				title = { Text(stringResource(R.string.hus_down)) },
-				text = { Text(stringResource(if (unavailable) R.string.aa_unavailable else R.string.hus_down_action)) },
-				confirmButton = {
-					if (!unavailable) TextButton({
-						try {
-							startActivity(ProxyService.aaSettings())
-							dismissed = true
-						} catch (_: ActivityNotFoundException) {
-							unavailable = true
-						} catch (_: SecurityException) {
-							unavailable = true
+			if (!dismissed) {
+				AlertDialog(
+					onDismissRequest = { dismissed = true },
+					title = { Text(stringResource(R.string.hus_down)) },
+					text = { Text(stringResource(if (unavailable) R.string.aa_unavailable else R.string.hus_down_action)) },
+					confirmButton = {
+						if (!unavailable) {
+							TextButton({
+								try {
+									startActivity(ProxyService.aaSettings())
+									dismissed = true
+								} catch (_: ActivityNotFoundException) {
+									unavailable = true
+								} catch (_: SecurityException) {
+									unavailable = true
+								}
+							}) { Text(stringResource(R.string.aa_settings)) }
 						}
-					}) { Text(stringResource(R.string.aa_settings)) }
-				},
-				dismissButton = {
-					TextButton({ dismissed = true }) { Text(stringResource(android.R.string.cancel)) }
-				}
-			)
+					},
+					dismissButton = {
+						TextButton({ dismissed = true }) { Text(stringResource(android.R.string.cancel)) }
+					}
+				)
+			}
 		}
 		val running by ProxyService.running.collectAsState()
 		val status by ProxyService.status.collectAsState()
