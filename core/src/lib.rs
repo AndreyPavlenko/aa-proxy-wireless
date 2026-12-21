@@ -8,6 +8,7 @@ mod frame;
 mod h264;
 #[cfg(target_os = "android")]
 mod jni;
+pub mod nav;
 pub mod overlay;
 pub mod patch;
 mod proxy;
@@ -23,6 +24,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 /// Ok(()) when a peer closes after the handshake completed; Err with readable text otherwise.
 /// `diag`: verbose diagnostic logging (metadata only).
 /// `codec`: transcoder for the on-demand video overlay; None disables it.
+/// `nav`: the app's receiver of navigation messages ([`patch::FLAG_NAV_HUD`]); None: no navigation channel is declared.
 pub fn run(
     phone: std::net::TcpStream,
     car: std::net::TcpStream,
@@ -30,10 +32,11 @@ pub fn run(
     opts: Opts,
     diag: bool,
     codec: Option<Box<dyn overlay::Codec>>,
+    nav: Option<Box<dyn nav::NavSink>>,
 ) -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .build()?
-        .block_on(proxy::run(phone, car, cert_dir, opts, diag, codec))
+        .block_on(proxy::run(phone, car, cert_dir, opts, diag, codec, nav))
 }

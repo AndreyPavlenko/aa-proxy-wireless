@@ -18,6 +18,8 @@ pub const FLAG_LEAVE_TO_MAP: i32 = 8;
 /// While the car shows its own screen (reverse camera), keep it from the phone: Android Auto then keeps its displays on and
 /// a full-screen app (Fermata) plays on, as behind another Android Auto app ([`crate::overlay`]).
 pub const FLAG_KEEP_SCREEN: i32 = 16;
+/// Declare a navigation status (instrument cluster) channel to the phone on the car's behalf, for turn-by-turn data (`nav`).
+pub const FLAG_NAV_HUD: i32 = 32;
 
 const DHU_MAKE: &str = "Google";
 const DHU_MODEL: &str = "Desktop Head Unit";
@@ -33,6 +35,8 @@ pub struct Opts {
     pub keep_screen: bool,
     /// Declare the Navigation key, to press it when the car vanishes ([`FLAG_LEAVE_TO_MAP`]).
     pub leave_to_map: bool,
+    /// Declare a navigation status channel to the phone ([`FLAG_NAV_HUD`]).
+    pub nav_hud: bool,
 }
 
 impl Opts {
@@ -45,6 +49,7 @@ impl Opts {
             developer_mode: flags & FLAG_DEVELOPER_MODE != 0,
             keep_screen: flags & FLAG_KEEP_SCREEN != 0,
             leave_to_map: flags & FLAG_LEAVE_TO_MAP != 0,
+            nav_hud: flags & FLAG_NAV_HUD != 0,
         }
     }
 }
@@ -56,6 +61,8 @@ pub struct Patcher {
     input: Option<u8>,
     /// The proxy added the Navigation key to that channel (the car did not declare it).
     nav_key_added: bool,
+    /// The navigation status channel declared to the phone ([`FLAG_NAV_HUD`]).
+    hud: Option<u8>,
 }
 
 impl Patcher {
@@ -65,7 +72,13 @@ impl Patcher {
             sensor: None,
             input: None,
             nav_key_added: false,
+            hud: None,
         }
+    }
+
+    /// The navigation status channel declared to the phone, once the car's ServiceDiscoveryResponse has passed.
+    pub fn hud(&self) -> Option<u8> {
+        self.hud
     }
 
     /// The input channel to press the Navigation key on when the car vanishes; None unless declared.
@@ -89,6 +102,7 @@ impl Patcher {
                     || o.video_in_motion
                     || o.developer_mode
                     || o.leave_to_map
+                    || o.nav_hud
             }
             ch => self.sensor == Some(ch),
         }
@@ -105,9 +119,10 @@ impl Patcher {
         let id = u16::from_be_bytes(id);
         match channel {
             0 if id == MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16 => {
-                let (opts, sensor, input, added_key) = (
+                let (opts, sensor, hud, input, added_key) = (
                     self.opts,
                     &mut self.sensor,
+                    &mut self.hud,
                     &mut self.input,
                     &mut self.nav_key_added,
                 );
@@ -118,6 +133,10 @@ impl Patcher {
                         *input = ch;
                         *added_key = added;
                         changed |= added;
+                    }
+                    if opts.nav_hud {
+                        *hud = crate::nav::declare(sdr);
+                        changed |= hud.is_some();
                     }
                     changed
                 })
@@ -540,6 +559,7 @@ mod tests {
             }
         );
         assert!(Opts::from_flags(0, FLAG_KEEP_SCREEN).keep_screen);
+        assert!(Opts::from_flags(0, FLAG_NAV_HUD).nav_hud);
     }
 
     #[test]

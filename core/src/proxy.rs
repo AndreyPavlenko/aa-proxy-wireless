@@ -2,6 +2,7 @@
 // Ported from aa-proxy-rs mitm.rs proxy() (Copyright (C) Mariusz Białończyk and aa-proxy-rs contributors), GPL-2.0-only.
 
 use crate::frame::{self, Header, ENCRYPTED, FIRST, LAST, MASK};
+use crate::nav::{Nav, NavSink};
 use crate::overlay::{Codec, Overlay};
 use crate::patch::{log_services, Opts, Patcher};
 use crate::protos::key_event::Key;
@@ -27,8 +28,8 @@ use tokio::net::TcpStream;
 /// Soft cap on buffered bytes per direction; reading pauses above it (backpressure).
 const CAP: usize = 1 << 20;
 const READ_CHUNK: usize = 64 << 10;
-/// Hard cap on a reassembled car->phone message.
-const MAX_MSG: usize = 1 << 20;
+/// Hard cap on a reassembled message.
+pub(crate) const MAX_MSG: usize = 1 << 20;
 /// Best-effort time to deliver queued data after a peer disconnects.
 const LINGER: Duration = Duration::from_secs(1);
 /// Read timeout per side, as in aa-proxy-rs.
@@ -439,6 +440,8 @@ fn pump(
     dst: &mut Side,
     mut rw: Option<&mut Rewriter>,
     ov: &mut Overlay,
+    // Phone side: the proxy's own navigation status channel, answered here and never relayed to the car
+    mut nav: Option<&mut Nav>,
     // Phone side: key binding requests that must not ask the car for the Navigation key
     mut unbind: Option<&mut Unbind>,
     plain: &mut Vec<u8>,
@@ -514,6 +517,13 @@ fn pump(
                 if !done {
                     plain.clear();
                     open(&mut src.tls, h.flags, payload, plain)?;
+                    if let Some(nav) = nav.as_deref_mut().filter(|n| n.channel() == Some(h.ch)) {
+                        if let Some((flags, reply)) = nav.phone(h, plain) {
+                            put(&mut src.tls, &mut src.out, h.ch, flags, 0, &reply)?;
+                        }
+                        pos += h.hlen + h.len;
+                        continue;
+                    }
                     if rw.is_none() {
                         if h.ch == 0 && h.flags & FIRST != 0 {
                             if let Some(id) = bye_id(plain) {
@@ -575,7 +585,17 @@ pub async fn run(
     opts: Opts,
     diag: bool,
     codec: Option<Box<dyn Codec>>,
+    nav: Option<Box<dyn NavSink>>,
 ) -> Result<()> {
+    let mut nav = Nav::new(nav);
+    if opts.nav_hud && !nav.available() {
+        warn!("nav: no receiver in the app; no navigation channel declared");
+    }
+    // Declared only with a receiver for its messages
+    let opts = Opts {
+        nav_hud: opts.nav_hud && nav.available(),
+        ..opts
+    };
     if diag {
         diag::log_own_cert(certs);
     }
@@ -641,6 +661,7 @@ pub async fn run(
                     Some(&mut rw),
                     &mut ov,
                     None,
+                    None,
                     &mut plain,
                     diag,
                 )
@@ -648,12 +669,15 @@ pub async fn run(
                     car_failed = true;
                     format!("car: {e}")
                 })?;
+                // Known once the car's ServiceDiscoveryResponse has passed, before the phone opens channels.
+                nav.set_channel(rw.patcher.hud());
                 unbind.ch = rw.patcher.added_nav_key();
                 let p = pump(
                     &mut phone,
                     &mut car,
                     None,
                     &mut ov,
+                    Some(&mut nav),
                     Some(&mut unbind),
                     &mut plain,
                     diag,
@@ -1011,8 +1035,12 @@ async fn finish_answer(g: &mut Gone<'_>, cause: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protos::ControlMessageType::MESSAGE_SERVICE_DISCOVERY_RESPONSE;
-    use crate::protos::{Service, ServiceDiscoveryResponse};
+    use crate::frame::CONTROL;
+    use crate::protos::ControlMessageType::{
+        MESSAGE_CHANNEL_OPEN_REQUEST, MESSAGE_CHANNEL_OPEN_RESPONSE,
+        MESSAGE_SERVICE_DISCOVERY_RESPONSE,
+    };
+    use crate::protos::{ChannelOpenRequest, Service, ServiceDiscoveryResponse};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream as StdStream};
     use std::path::PathBuf;
@@ -1117,8 +1145,9 @@ mod tests {
     fn session_relays_both_ways() {
         let (car_peer, car) = pair();
         let (phone_peer, phone) = pair();
-        let proxy =
-            thread::spawn(move || crate::run(phone, car, &certs(), Opts::default(), false, None));
+        let proxy = thread::spawn(move || {
+            crate::run(phone, car, &certs(), Opts::default(), false, None, None)
+        });
         let phone = thread::spawn(move || {
             let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
             assert_eq!(p.recv().1, VERSION_REQ);
@@ -1192,10 +1221,21 @@ mod tests {
         phone: impl FnOnce(&mut Peer) + Send + 'static,
         car: impl FnOnce(&mut Peer),
     ) -> Result<()> {
+        session_with(opts, None, phone, car)
+    }
+
+    /// [`session`] with a receiver of navigation messages.
+    fn session_with(
+        opts: Opts,
+        nav: Option<Box<dyn NavSink>>,
+        phone: impl FnOnce(&mut Peer) + Send + 'static,
+        car: impl FnOnce(&mut Peer),
+    ) -> Result<()> {
         let (car_peer, car_sock) = pair();
         let (phone_peer, phone_sock) = pair();
-        let proxy =
-            thread::spawn(move || crate::run(phone_sock, car_sock, &certs(), opts, false, None));
+        let proxy = thread::spawn(move || {
+            crate::run(phone_sock, car_sock, &certs(), opts, false, None, nav)
+        });
         let phone = thread::spawn(move || {
             let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
             assert_eq!(p.recv().1, VERSION_REQ);
@@ -1529,6 +1569,106 @@ mod tests {
         session(Opts::default(), phone, car).unwrap();
     }
 
+    /// The navigation status channel is declared to the phone and answered by the proxy; its messages go to the app, and
+    /// nothing of it reaches the car.
+    #[test]
+    fn nav_channel_is_the_proxys() {
+        let phone = |p: &mut Peer| {
+            let (h, sdr) = p.recv();
+            assert_eq!(h.ch, 0);
+            let sdr = ServiceDiscoveryResponse::parse_from_bytes(&sdr[2..]).unwrap();
+            let nav = sdr
+                .services
+                .iter()
+                .find(|s| s.navigation_status_service.is_some())
+                .expect("navigation status service declared");
+            // After the car's highest id
+            assert_eq!(nav.id(), 2);
+            let mut req = ChannelOpenRequest::new();
+            req.set_priority(0);
+            req.set_service_id(2);
+            let mut m = (MESSAGE_CHANNEL_OPEN_REQUEST as u16).to_be_bytes().to_vec();
+            req.write_to_vec(&mut m).unwrap();
+            p.send(2, ENCRYPTED | CONTROL | FIRST | LAST, 0, &m);
+            let (h, r) = p.recv();
+            assert_eq!(
+                (h.ch, h.flags, id(&r)),
+                (
+                    2,
+                    ENCRYPTED | CONTROL | FIRST | LAST,
+                    MESSAGE_CHANNEL_OPEN_RESPONSE as u16
+                )
+            );
+            // Navigation data for the app, the channel closed, then a message for the car
+            p.send(2, ENCRYPTED | FIRST | LAST, 0, b"\x80\x05\x08\x01\x10\x02");
+            p.send(2, ENCRYPTED | CONTROL | FIRST | LAST, 0, b"\x00\x09");
+            p.send(3, ENCRYPTED | FIRST | LAST, 0, b"\x00\x0bpong");
+            // The car leaves: the goodbye, then the end
+            assert_eq!(id(&p.recv().1), BYE_REQUEST);
+            p.send(0, ENCRYPTED | FIRST | LAST, 0, &BYE_RESPONSE.to_be_bytes());
+            expect_eof(p);
+        };
+        let car = |c: &mut Peer| {
+            let mut sdr = ServiceDiscoveryResponse::new();
+            let mut s = Service::new();
+            s.set_id(1);
+            sdr.services.push(s);
+            let mut m = (MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16)
+                .to_be_bytes()
+                .to_vec();
+            sdr.write_to_vec(&mut m).unwrap();
+            c.send(0, ENCRYPTED | FIRST | LAST, 0, &m);
+            // Only the ch3 message arrives: nothing of the navigation channel reaches the car
+            let (h, pong) = c.recv();
+            assert_eq!((h.ch, pong.as_slice()), (3, &b"\x00\x0bpong"[..]));
+        };
+        let opts = Opts {
+            nav_hud: true,
+            ..Opts::default()
+        };
+        let (sink, log) = crate::nav::tests::recorder(usize::MAX);
+        session_with(opts, Some(sink), phone, car).unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                (0x8005, Some(b"\x08\x01\x10\x02".to_vec())),
+                (crate::nav::RESET, None)
+            ]
+        );
+    }
+
+    /// Without a receiver in the app no navigation channel is declared.
+    #[test]
+    fn nav_channel_needs_a_receiver() {
+        let phone = |p: &mut Peer| {
+            let (_, sdr) = p.recv();
+            let sdr = ServiceDiscoveryResponse::parse_from_bytes(&sdr[2..]).unwrap();
+            assert!(sdr
+                .services
+                .iter()
+                .all(|s| s.navigation_status_service.is_none()));
+            assert_eq!(id(&p.recv().1), BYE_REQUEST);
+            p.send(0, ENCRYPTED | FIRST | LAST, 0, &BYE_RESPONSE.to_be_bytes());
+            expect_eof(p);
+        };
+        let car = |c: &mut Peer| {
+            let mut sdr = ServiceDiscoveryResponse::new();
+            let mut s = Service::new();
+            s.set_id(1);
+            sdr.services.push(s);
+            let mut m = (MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16)
+                .to_be_bytes()
+                .to_vec();
+            sdr.write_to_vec(&mut m).unwrap();
+            c.send(0, ENCRYPTED | FIRST | LAST, 0, &m);
+        };
+        let opts = Opts {
+            nav_hud: true,
+            ..Opts::default()
+        };
+        session(opts, phone, car).unwrap();
+    }
+
     /// A failure on the phone's side (here its TLS) ends the session without a goodbye or a key press to it.
     #[test]
     fn no_goodbye_after_phone_failure() {
@@ -1565,7 +1705,8 @@ mod tests {
     fn auth_failure(opts: Opts) {
         let (car_peer, car) = pair();
         let (phone_peer, phone) = pair();
-        let proxy = thread::spawn(move || crate::run(phone, car, &certs(), opts, false, None));
+        let proxy =
+            thread::spawn(move || crate::run(phone, car, &certs(), opts, false, None, None));
         let phone = thread::spawn(move || {
             let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
             assert_eq!(p.recv().1, VERSION_REQ);
@@ -1647,7 +1788,7 @@ mod tests {
         let (car_peer, car) = pair();
         let (_phone_peer, phone) = pair();
         drop(car_peer);
-        let err = crate::run(phone, car, &certs(), Opts::default(), false, None).unwrap_err();
+        let err = crate::run(phone, car, &certs(), Opts::default(), false, None, None).unwrap_err();
         assert_eq!(err.to_string(), "car disconnected during handshake");
     }
 
@@ -1656,7 +1797,7 @@ mod tests {
         let (car_peer, car) = pair();
         let (_phone_peer, phone) = pair();
         Peer::new(car_peer, tls::client(&certs()).unwrap()).send(0, FIRST | LAST, 0, VERSION_REQ);
-        let err = crate::run(phone, car, &certs(), Opts::default(), false, None).unwrap_err();
+        let err = crate::run(phone, car, &certs(), Opts::default(), false, None, None).unwrap_err();
         assert_eq!(
             err.to_string(),
             "car disconnected: phone sent no version response"

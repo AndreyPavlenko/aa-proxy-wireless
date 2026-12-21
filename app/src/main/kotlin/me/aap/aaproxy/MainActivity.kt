@@ -248,6 +248,7 @@ class MainActivity : ComponentActivity() {
 						lifecycleScope.launch(Dispatchers.IO) { Diag.update(applicationContext) }
 					}
 					Hint(stringResource(R.string.diag_bt))
+					Toggle(stringResource(R.string.nav_log), stringResource(R.string.nav_log_desc), prefs::navHud)
 					var target by remember { mutableStateOf(prefs.testHeadUnit) }
 					OutlinedTextField(
 						target,

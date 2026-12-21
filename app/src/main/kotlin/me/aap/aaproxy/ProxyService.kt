@@ -302,6 +302,10 @@ class ProxyService : Service() {
 						continue
 					}
 				val started = SystemClock.elapsedRealtime()
+				// Once for the whole session: the receiver, the flags and the core's logging agree
+				val diag = Diag.on
+				// Only logged for now: of no use without detailed logging
+				val nav = if (prefs.navHud && diag) NavReceiver({ Log.i(TAG, it) }) else null
 				val err =
 					try {
 						active = true
@@ -316,8 +320,12 @@ class ProxyService : Service() {
 								ParcelFileDescriptor.adoptFd(phoneFd).close()
 								throw e
 							}
-						Native.run(phoneFd, carFd, certs.path, prefs.dpi, prefs.flags, if (Diag.on) 1 else 0)
+						val flags = prefs.flags or if (nav != null) Native.FLAG_NAV_HUD else 0
+						Overlay.nav = nav
+						Native.run(phoneFd, carFd, certs.path, prefs.dpi, flags, if (diag) 1 else 0)
 					} finally {
+						Overlay.nav = null
+						nav?.close()
 						// A grace elapsing between here and run()'s exit would replace the error status with "Stopped"
 						handler.removeCallbacks(stopSoon)
 						active = false

@@ -1,9 +1,11 @@
 //! JNI entry points for `me.aap.aaproxy.Native`, `me.aap.aaproxy.Overlay` upcalls and logcat logging.
 
+use crate::nav::NavSink;
 use crate::overlay::{self, Codec, FAILED, HDR};
+use crate::patch::FLAG_NAV_HUD;
 use crate::Opts;
 use jni::errors::LogErrorAndDefault;
-use jni::objects::{Global, JByteBuffer, JClass, JString};
+use jni::objects::{Global, JByteArray, JByteBuffer, JClass, JString};
 use jni::strings::JNIStr;
 use jni::sys::{jboolean, jint, jlong};
 use jni::{jni_sig, jni_str, Env, EnvUnowned, JavaVM};
@@ -67,6 +69,18 @@ struct Jni {
 }
 
 impl Jni {
+    /// `Overlay` for the upcalls, from a class resolved by a Java-initiated call (like `Native.run`, the only kind that
+    /// sees app classes); None, logged, on failure.
+    fn new(env: &mut Env, class: &JClass) -> Option<Self> {
+        let jni = (|| {
+            Ok::<_, jni::errors::Error>(Jni {
+                class: env.new_global_ref(class)?,
+                vm: env.get_java_vm()?,
+            })
+        })();
+        jni.map_err(|e| warn!("overlay unavailable: {e}")).ok()
+    }
+
     /// Runs one upcall in its own local frame (`Native.run` never returns during a session);
     /// None, logged, on failure or a Java exception.
     fn call<T>(
@@ -74,11 +88,23 @@ impl Jni {
         name: &JNIStr,
         f: impl FnOnce(&mut Env, &JClass) -> jni::errors::Result<T>,
     ) -> Option<T> {
+        self.upcall(name, true, f)
+    }
+
+    /// [`Self::call`]; a Java exception is described only if `describe`.
+    fn upcall<T>(
+        &self,
+        name: &JNIStr,
+        describe: bool,
+        f: impl FnOnce(&mut Env, &JClass) -> jni::errors::Result<T>,
+    ) -> Option<T> {
         self.vm
             .with_top_local_frame(|env| {
                 let res = env.with_local_frame(4, |env| f(env, &self.class));
                 if env.exception_check() {
-                    env.exception_describe();
+                    if describe {
+                        env.exception_describe();
+                    }
                     env.exception_clear();
                 }
                 res
@@ -146,6 +172,45 @@ impl Codec for Jni {
             env.call_static_method(class, jni_str!("screen"), jni_sig!("(IIIIIII)V"), &args)
                 .map(drop)
         });
+    }
+}
+
+/// Navigation messages for `Overlay.nav`, called on the session thread.
+struct NavJni(Jni);
+
+impl NavJni {
+    /// None if `Overlay` has no `nav`: then no navigation channel is declared.
+    fn new(env: &mut Env, class: &JClass) -> Option<Self> {
+        if env
+            .get_static_method_id(class, jni_str!("nav"), jni_sig!("(I[B)V"))
+            .is_err()
+        {
+            env.exception_clear();
+            return None;
+        }
+        Jni::new(env, class).map(Self)
+    }
+}
+
+impl NavSink for NavJni {
+    fn nav(&mut self, id: u16, body: Option<&[u8]>) -> bool {
+        // Not described: an exception's text may carry navigation data
+        self.0
+            .upcall(jni_str!("nav"), false, |env, class| {
+                // Null for a reset: no array to allocate
+                let body = match body {
+                    Some(b) => env.byte_array_from_slice(b)?,
+                    None => JByteArray::null(),
+                };
+                env.call_static_method(
+                    class,
+                    jni_str!("nav"),
+                    jni_sig!("(I[B)V"),
+                    &[i32::from(id).into(), (&body).into()],
+                )
+                .map(drop)
+            })
+            .is_some()
     }
 }
 
@@ -219,20 +284,23 @@ pub extern "system" fn Java_me_aap_aaproxy_Native_run<'local>(
     };
     env.with_env(|env| -> jni::errors::Result<_> {
         // App classes resolve only from a Java-initiated call like this one.
-        let codec = env
+        let overlay = env
             .find_class(jni_str!("me/aap/aaproxy/Overlay"))
-            .and_then(|c| {
-                Ok(Jni {
-                    class: env.new_global_ref(c)?,
-                    vm: env.get_java_vm()?,
-                })
-            })
             .map_err(|e| {
                 env.exception_clear();
                 warn!("overlay unavailable: {e}");
             })
-            .ok()
+            .ok();
+        let codec = overlay
+            .as_ref()
+            .and_then(|c| Jni::new(env, c))
             .map(|j| Box::new(j) as Box<dyn Codec>);
+        // Resolved before the session, which declares the channel only with a receiver
+        let nav = overlay
+            .as_ref()
+            .filter(|_| flags & FLAG_NAV_HUD != 0)
+            .and_then(|c| NavJni::new(env, c))
+            .map(|n| Box::new(n) as Box<dyn NavSink>);
         let res = match cert_dir.try_to_string(env) {
             Ok(dir) => catch_unwind(AssertUnwindSafe(|| {
                 crate::run(
@@ -242,6 +310,7 @@ pub extern "system" fn Java_me_aap_aaproxy_Native_run<'local>(
                     Opts::from_flags(dpi, flags),
                     diag != 0,
                     codec,
+                    nav,
                 )
                 .map_err(|e| e.to_string())
             }))

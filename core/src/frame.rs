@@ -6,6 +6,9 @@ use std::ops::Range;
 pub const FIRST: u8 = 1 << 0;
 pub const LAST: u8 = 1 << 1;
 pub const MASK: u8 = FIRST | LAST;
+/// A control message (e.g. CHANNEL_OPEN) on a service channel; relayed as is, named for the tests.
+#[cfg(test)]
+pub const CONTROL: u8 = 1 << 2;
 pub const ENCRYPTED: u8 = 1 << 3;
 
 /// Plaintext payload per FIRST fragment, as observed in native AA streams.
