@@ -8,6 +8,7 @@ mod frame;
 mod h264;
 #[cfg(target_os = "android")]
 mod jni;
+pub mod mouse;
 pub mod nav;
 pub mod overlay;
 pub mod patch;
