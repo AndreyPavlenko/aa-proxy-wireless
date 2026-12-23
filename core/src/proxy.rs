@@ -15,6 +15,7 @@ use crate::protos::InputMessageId::{
 use crate::protos::{
     ByeByeReason, ByeByeRequest, ByeByeResponse, InputReport, KeyBindingRequest, KeyCode,
 };
+use crate::resume::{Phone, Resume};
 use crate::{diag, tls, Result};
 use log::{debug, info, warn};
 use protobuf::Message;
@@ -23,6 +24,7 @@ use std::collections::hash_map::{Entry, HashMap};
 use std::io::ErrorKind::WouldBlock;
 use std::path::Path;
 use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 /// Soft cap on buffered bytes per direction; reading pauses above it (backpressure).
@@ -42,6 +44,13 @@ const SSL: [u8; 2] = (MESSAGE_ENCAPSULATED_SSL as u16).to_be_bytes();
 const BYE_WAIT: Duration = Duration::from_secs(1);
 /// How long Android Auto has to switch to the map after the proxy presses Navigation for a vanished car.
 const MAP_WAIT: Duration = Duration::from_secs(1);
+/// A dead Android Auto's server is down for about a second; one still closing its session would waste a connection.
+const RESTART_PAUSE: Duration = Duration::from_secs(1);
+/// How long the car is kept waiting for Android Auto's server to come back, and then for the phone's handshake.
+const RESTART_WAIT: Duration = Duration::from_secs(8);
+const RESTART_HANDSHAKE: Duration = Duration::from_secs(5);
+/// Between attempts to connect to the restarted server.
+const RESTART_POLL: Duration = Duration::from_millis(250);
 const BYE_REQUEST: u16 = MESSAGE_BYEBYE_REQUEST as u16;
 const BYE_RESPONSE: u16 = MESSAGE_BYEBYE_RESPONSE as u16;
 
@@ -205,6 +214,7 @@ impl Rewriter {
         dst: &mut Connection,
         out: &mut Vec<u8>,
         ov: &mut Overlay,
+        rs: &mut Resume,
     ) -> Result<bool> {
         let first = h.flags & FIRST != 0;
         let mut e = match self.asm.entry(h.ch) {
@@ -242,12 +252,23 @@ impl Rewriter {
         }
         let (flags, _, mut msg) = e.remove();
         if h.ch == 0 {
-            self.bye |= bye_id(&msg).is_some();
+            let bye = bye_id(&msg);
             car_control(&msg, self.diag)?;
+            // With a Navigation key to press first, the goodbye is said by the proxy at the end of the session
+            if bye == Some(BYE_REQUEST) && self.patcher.input().is_some() {
+                rs.bye = Some(msg);
+                return Ok(true);
+            }
+            self.bye |= bye.is_some();
             // Before patching: what the car itself declares (e.g. an instrument cluster navigation channel)
             log_services(&msg);
         }
         self.patcher.car_to_phone(h.ch, &mut msg)?;
+        if h.ch == 0 {
+            rs.control(flags, &msg);
+        } else {
+            rs.opened(h.ch, flags, &msg);
+        }
         if !ov.car(h.ch, &mut msg) {
             return Ok(true);
         }
@@ -280,9 +301,18 @@ fn car_control(msg: &[u8], diag: bool) -> Result<()> {
 
 /// The message id if a channel-0 message is a BYEBYE request or response.
 fn bye_id(msg: &[u8]) -> Option<u16> {
-    msg.first_chunk()
-        .map(|b| u16::from_be_bytes(*b))
-        .filter(|&id| id == BYE_REQUEST || id == BYE_RESPONSE)
+    message_id(msg).filter(|&id| id == BYE_REQUEST || id == BYE_RESPONSE)
+}
+
+pub(crate) fn message_id(msg: &[u8]) -> Option<u16> {
+    msg.first_chunk().map(|b| u16::from_be_bytes(*b))
+}
+
+/// `[id][message]`.
+pub(crate) fn encode(id: u16, m: &impl Message) -> Result<Vec<u8>> {
+    let mut msg = id.to_be_bytes().to_vec();
+    m.write_to_vec(&mut msg)?;
+    Ok(msg)
 }
 
 /// Removes KEYCODE_NAVIGATION from the phone's KEY_BINDING_REQUEST, `[id][KeyBindingRequest]`: the proxy declared the key
@@ -365,7 +395,12 @@ impl Unbind {
 }
 
 /// Appends the plaintext of a frame payload to `out`.
-fn open(tls: &mut Connection, flags: u8, payload: &[u8], out: &mut Vec<u8>) -> Result<()> {
+pub(crate) fn open(
+    tls: &mut Connection,
+    flags: u8,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
     if flags & ENCRYPTED != 0 {
         tls::read(tls, payload, out)
     } else {
@@ -375,7 +410,7 @@ fn open(tls: &mut Connection, flags: u8, payload: &[u8], out: &mut Vec<u8>) -> R
 }
 
 /// Appends one frame carrying `data`, encrypted if `flags` says so.
-fn put(
+pub(crate) fn put(
     tls: &mut Connection,
     out: &mut Vec<u8>,
     ch: u8,
@@ -444,6 +479,7 @@ fn pump(
     mut nav: Option<&mut Nav>,
     // Phone side: key binding requests that must not ask the car for the Navigation key
     mut unbind: Option<&mut Unbind>,
+    rs: &mut Resume,
     plain: &mut Vec<u8>,
     diag: bool,
 ) -> Result<bool> {
@@ -472,6 +508,7 @@ fn pump(
                         be16(payload, 4)
                     );
                 }
+                rs.version = frame.to_vec();
                 dst.out.extend_from_slice(frame);
                 src.stage = Stage::Wait;
                 dst.stage = Stage::Response;
@@ -486,9 +523,12 @@ fn pump(
                         be16(payload, 6)
                     );
                 }
-                dst.out.extend_from_slice(frame);
+                // The car is past this if the phone has restarted
+                if dst.stage != Stage::Ready {
+                    dst.out.extend_from_slice(frame);
+                    dst.stage = Stage::Handshake;
+                }
                 src.stage = Stage::Handshake;
-                dst.stage = Stage::Handshake;
                 ssl_out(&mut src.tls, &mut src.out)?;
             }
             // Non-SSL frames during the handshake are dropped, as in aa-proxy-rs.
@@ -503,6 +543,9 @@ fn pump(
                         if diag {
                             diag::log_tls(src.name, &src.tls);
                         }
+                        if let Some((flags, msg)) = rs.auth() {
+                            put(&mut src.tls, &mut src.out, 0, flags | FIRST | LAST, 0, msg)?;
+                        }
                     }
                 }
             }
@@ -510,7 +553,16 @@ fn pump(
             Stage::Ready => {
                 let done = match rw.as_deref_mut() {
                     Some(rw) => {
-                        rw.frame(h, payload, &mut src.tls, &mut dst.tls, &mut dst.out, ov)?
+                        rs.car(h, payload, &mut src.tls, &mut src.out, plain)?
+                            || rw.frame(
+                                h,
+                                payload,
+                                &mut src.tls,
+                                &mut dst.tls,
+                                &mut dst.out,
+                                ov,
+                                rs,
+                            )?
                     }
                     None => false,
                 };
@@ -525,6 +577,27 @@ fn pump(
                         continue;
                     }
                     if rw.is_none() {
+                        match rs.phone(h, plain, ov)? {
+                            Phone::Relay => {}
+                            Phone::Drop => {
+                                pos += h.hlen + h.len;
+                                continue;
+                            }
+                            Phone::Answer(flags, msg) => {
+                                for (kind, range) in frame::fragments(msg.len()) {
+                                    put(
+                                        &mut src.tls,
+                                        &mut src.out,
+                                        h.ch,
+                                        flags | kind,
+                                        msg.len() as u32,
+                                        &msg[range],
+                                    )?;
+                                }
+                                pos += h.hlen + h.len;
+                                continue;
+                            }
+                        }
                         if h.ch == 0 && h.flags & FIRST != 0 {
                             if let Some(id) = bye_id(plain) {
                                 src.bye = Some(id);
@@ -555,11 +628,17 @@ fn pump(
                     }
                     // Only the car side has a rewriter; the overlay sees both directions.
                     let fwd = match rw {
-                        Some(_) => ov.car(h.ch, plain),
+                        Some(_) => {
+                            rs.opened(h.ch, h.flags, plain);
+                            ov.car(h.ch, plain)
+                        }
                         None => ov.phone(h, plain)?,
                     };
                     if fwd {
                         put(&mut dst.tls, &mut dst.out, h.ch, h.flags, h.total, plain)?;
+                        if rw.is_none() {
+                            rs.relayed(h, plain.len());
+                        }
                     }
                     if rw.is_none() {
                         inject(ov, dst, src)?;
@@ -611,110 +690,183 @@ pub async fn run(
     ov.set_keep_screen(opts.keep_screen);
     let mut plain = Vec::new();
     let mut unbind = Unbind::default();
+    let mut rs = Resume::default();
+    let addr = phone.sock.peer_addr();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     // The car's own messages failed (protocol, TLS): it is not just gone
     let mut car_failed = false;
-    let end: Result<()> = async {
-        loop {
-            let rd = [car.can_read(&phone), phone.can_read(&car)];
-            // Readiness futures borrow the sockets immutably and are cancel-safe; so is Notified.
-            let (timed, poll) = tokio::select! {
-                r = car.sock.readable(), if rd[0] => r.map(|_| (false, false))?,
-                r = phone.sock.readable(), if rd[1] => r.map(|_| (false, false))?,
-                r = car.sock.writable(), if car.pending() > 0 => r.map(|_| (false, false))?,
-                r = phone.sock.writable(), if phone.pending() > 0 => r.map(|_| (false, false))?,
-                _ = tick.tick() => (true, true),
-                _ = ov.woken() => (false, true),
-            };
-            if timed {
-                let now = Instant::now();
-                let armed = [rd[0] && car.awaited(&phone), rd[1] && phone.awaited(&car)];
-                for (side, armed) in [(&mut car, armed[0]), (&mut phone, armed[1])] {
-                    let silent = now - side.rx_at;
-                    if !armed {
-                        side.rx_at = now;
-                    } else if silent > TIMEOUT {
-                        side.closed = true;
-                        return Err(
-                            format!("{}: no data for {}s", side.name, TIMEOUT.as_secs()).into()
-                        );
-                    } else if silent > STALL {
-                        warn!(
-                            "{}: silent for {} ms, pending={} {}",
-                            side.name,
-                            silent.as_millis(),
-                            side.pending(),
-                            diag::tcp_info(&side.sock)
-                                .as_deref()
-                                .unwrap_or("no TCP info")
-                        );
+    // The phone is there but misbehaves or hangs: not a restart
+    let mut phone_failed = false;
+    let end = loop {
+        let end: Result<()> = async {
+            loop {
+                let rd = [car.can_read(&phone), phone.can_read(&car)];
+                // Readiness futures borrow the sockets immutably and are cancel-safe; so is Notified.
+                let (timed, poll) = tokio::select! {
+                    r = car.sock.readable(), if rd[0] => r.map(|_| (false, false))?,
+                    r = phone.sock.readable(), if rd[1] => r.map(|_| (false, false))?,
+                    r = car.sock.writable(), if car.pending() > 0 => r.map(|_| (false, false))?,
+                    r = phone.sock.writable(), if phone.pending() > 0 => r.map(|_| (false, false))?,
+                    _ = tick.tick() => (true, true),
+                    _ = ov.woken() => (false, true),
+                };
+                if timed {
+                    if phone.stage != Stage::Ready
+                        && rs.restarted()
+                        && phone.rx_at.elapsed() > RESTART_HANDSHAKE
+                    {
+                        phone.closed = true;
+                        phone_failed = true;
+                        return Err("phone: no answer after its restart".into());
+                    }
+                    let now = Instant::now();
+                    let armed = [rd[0] && car.awaited(&phone), rd[1] && phone.awaited(&car)];
+                    for (side, armed) in [(&mut car, armed[0]), (&mut phone, armed[1])] {
+                        let silent = now - side.rx_at;
+                        if !armed {
+                            side.rx_at = now;
+                        } else if silent > TIMEOUT {
+                            side.closed = true;
+                            phone_failed = true;
+                            return Err(format!(
+                                "{}: no data for {}s",
+                                side.name,
+                                TIMEOUT.as_secs()
+                            )
+                            .into());
+                        } else if silent > STALL {
+                            warn!(
+                                "{}: silent for {} ms, pending={} {}",
+                                side.name,
+                                silent.as_millis(),
+                                side.pending(),
+                                diag::tcp_info(&side.sock)
+                                    .as_deref()
+                                    .unwrap_or("no TCP info")
+                            );
+                        }
                     }
                 }
-            }
-            let car_eof = rd[0] && !car.read()?;
-            let phone_eof = rd[1] && !phone.read()?;
-            // Until neither side progresses: a stage change on one side can unblock the other.
-            loop {
-                let c = pump(
-                    &mut car,
-                    &mut phone,
-                    Some(&mut rw),
-                    &mut ov,
-                    None,
-                    None,
-                    &mut plain,
-                    diag,
-                )
-                .map_err(|e| {
-                    car_failed = true;
-                    format!("car: {e}")
-                })?;
-                // Known once the car's ServiceDiscoveryResponse has passed, before the phone opens channels.
-                nav.set_channel(rw.patcher.hud());
-                unbind.ch = rw.patcher.added_nav_key();
-                let p = pump(
-                    &mut phone,
-                    &mut car,
-                    None,
-                    &mut ov,
-                    Some(&mut nav),
-                    Some(&mut unbind),
-                    &mut plain,
-                    diag,
-                )
-                .map_err(|e| {
-                    // A failed phone side (e.g. its TLS) gets nothing more, not even a goodbye
-                    phone.closed = true;
-                    format!("phone: {e}")
-                })?;
-                if !(c || p) {
-                    break;
+                let car_eof = rd[0] && !car.read()?;
+                let phone_eof = rd[1] && !phone.read()?;
+                // Until neither side progresses: a stage change on one side can unblock the other.
+                loop {
+                    let c = pump(
+                        &mut car,
+                        &mut phone,
+                        Some(&mut rw),
+                        &mut ov,
+                        None,
+                        None,
+                        &mut rs,
+                        &mut plain,
+                        diag,
+                    )
+                    .map_err(|e| {
+                        car_failed = true;
+                        format!("car: {e}")
+                    })?;
+                    // Known once the car's ServiceDiscoveryResponse has passed, before the phone opens channels.
+                    nav.set_channel(rw.patcher.hud());
+                    unbind.ch = rw.patcher.added_nav_key();
+                    let p = pump(
+                        &mut phone,
+                        &mut car,
+                        None,
+                        &mut ov,
+                        Some(&mut nav),
+                        Some(&mut unbind),
+                        &mut rs,
+                        &mut plain,
+                        diag,
+                    )
+                    .map_err(|e| {
+                        // A failed phone side (e.g. its TLS) gets nothing more, not even a goodbye
+                        phone.closed = true;
+                        phone_failed = true;
+                        format!("phone: {e}")
+                    })?;
+                    if !(c || p) {
+                        break;
+                    }
                 }
-            }
-            if poll {
-                ov.poll(Instant::now());
-                inject(&mut ov, &mut car, &mut phone)?;
-            }
-            car.flush()?;
-            phone.flush()?;
-            if car_eof || phone_eof {
-                let (closed, other) = if car_eof {
-                    (&car, &mut phone)
-                } else {
-                    (&phone, &mut car)
-                };
-                // Best effort: deliver what the closed side sent last (e.g. BYEBYE).
-                if let Ok(Err(e)) = tokio::time::timeout(LINGER, other.drain()).await {
-                    debug!("{}: final flush: {e}", other.name);
+                if rs.bye.is_some() {
+                    return Ok(());
                 }
-                return closed.eof(other);
+                if poll {
+                    ov.poll(Instant::now());
+                    inject(&mut ov, &mut car, &mut phone)?;
+                }
+                car.flush()?;
+                phone.flush()?;
+                // Told apart from a used-up server's "during handshake": a new session may work
+                if phone_eof && !car_eof && phone.stage != Stage::Ready && rs.restarted() {
+                    return Err("phone disconnected during its restart".into());
+                }
+                if car_eof || phone_eof {
+                    let (closed, other) = if car_eof {
+                        (&car, &mut phone)
+                    } else {
+                        (&phone, &mut car)
+                    };
+                    // Best effort: deliver what the closed side sent last (e.g. BYEBYE).
+                    if let Ok(Err(e)) = tokio::time::timeout(LINGER, other.drain()).await {
+                        debug!("{}: final flush: {e}", other.name);
+                    }
+                    return closed.eof(other);
+                }
             }
         }
+        .await;
+        if !phone.closed
+            || phone_failed
+            || car.closed
+            || car_failed
+            || rw.bye
+            || rs.bye.is_some()
+            || phone.bye.is_some()
+            || phone.stage != Stage::Ready
+            || !rs.possible()
+        {
+            break end;
+        }
+        let Ok(addr) = &addr else { break end };
+        info!("phone lost, keeping the car for Android Auto's restart");
+        // A server still alive may wait for this before it takes the next connection
+        let _ = phone.sock.shutdown().await;
+        match restart(*addr, &mut car, &mut rs, certs, &mut plain).await {
+            Ok(p) => phone = p,
+            Err(e) => {
+                info!("Android Auto not resumed: {e}");
+                break end;
+            }
+        }
+        ov.restart();
+        nav.restart();
+        unbind = Unbind::default();
+        rw.asm.clear();
+    };
+    if rs.bye.is_some() {
+        let answer = async {
+            put(
+                &mut car.tls,
+                &mut car.out,
+                0,
+                ENCRYPTED | FIRST | LAST,
+                0,
+                &bye_response()?,
+            )?;
+            car.drain().await
+        };
+        match tokio::time::timeout(LINGER, answer).await {
+            Ok(Ok(())) => info!("car said goodbye, answered"),
+            Ok(Err(e)) => info!("car said goodbye, answering failed: {e}"),
+            Err(_) => info!("car said goodbye, answer not delivered"),
+        }
     }
-    .await;
     let ready = car.stage == Stage::Ready && phone.stage == Stage::Ready;
     let what = farewell(
-        car.closed,
+        car.closed || rs.bye.is_some(),
         car_failed,
         rw.bye,
         !phone.closed,
@@ -723,6 +875,7 @@ pub async fn run(
     );
     if what != Farewell::None {
         let cause = match &end {
+            Ok(()) if rs.bye.is_some() => "car said goodbye".to_owned(),
             Ok(()) => "car disconnected".to_owned(),
             Err(e) => e.to_string(),
         };
@@ -730,6 +883,7 @@ pub async fn run(
             phone: &mut phone,
             ov: &mut ov,
             plain: &mut plain,
+            bye: rs.bye.take(),
         };
         if what == Farewell::Answer {
             answer_goodbye(&mut gone, &cause).await;
@@ -751,6 +905,52 @@ pub async fn run(
     end
 }
 
+/// Connects to Android Auto's server at `addr` once it is back; meanwhile the car's pings are answered and the rest of what
+/// it says is dropped.
+async fn restart(
+    addr: std::net::SocketAddr,
+    car: &mut Side,
+    rs: &mut Resume,
+    certs: &Path,
+    plain: &mut Vec<u8>,
+) -> Result<Side> {
+    rs.phone_lost(&mut car.tls, &mut car.out)?;
+    let lost = tokio::time::Instant::now();
+    let mut next = lost + RESTART_PAUSE;
+    loop {
+        let mut pos = 0;
+        while let Some(h) = frame::parse(&car.inb[pos..]) {
+            let payload = &car.inb[pos + h.hlen..pos + h.hlen + h.len];
+            rs.car(h, payload, &mut car.tls, &mut car.out, plain)?;
+            pos += h.hlen + h.len;
+        }
+        car.inb.drain(..pos);
+        if rs.bye.is_some() {
+            return Err("car said goodbye".into());
+        }
+        car.flush()?;
+        tokio::select! {
+            r = car.sock.readable() => {
+                r?;
+                if !car.read()? {
+                    return Err("car disconnected".into());
+                }
+            }
+            r = car.sock.writable(), if car.pending() > 0 => r?,
+            _ = tokio::time::sleep_until(next) => match TcpStream::connect(addr).await {
+                Ok(sock) => {
+                    let mut phone =
+                        Side::new("phone", sock.into_std()?, tls::client(certs)?, Stage::Response)?;
+                    phone.out.extend_from_slice(&rs.version);
+                    return Ok(phone);
+                }
+                Err(e) if lost.elapsed() > RESTART_WAIT => return Err(e.into()),
+                Err(_) => next = tokio::time::Instant::now() + RESTART_POLL,
+            },
+        }
+    }
+}
+
 /// What the proxy says to the phone when the session ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Farewell {
@@ -761,9 +961,10 @@ enum Farewell {
     Goodbye,
 }
 
-/// The car is gone (its socket closed, or it went silent, e.g. its Wi-Fi dropped with the ignition) while both sides were up
-/// and the phone is fine: end the session for the phone as the car would, so that Android Auto does not keep a dead client
-/// that crashes its next session. Nothing when the car said goodbye itself, after its own failure, or after the phone's.
+/// The car is gone (its socket closed, it went silent, e.g. its Wi-Fi dropped with the ignition, or the proxy answered its
+/// goodbye) while both sides were up and the phone is fine: end the session for the phone as the car would, so that Android
+/// Auto does not keep a dead client that crashes its next session. Nothing when the car's own goodbye was relayed, after
+/// its own failure, or after the phone's.
 fn farewell(
     car_gone: bool,
     car_failed: bool,
@@ -789,6 +990,8 @@ struct Gone<'a> {
     /// Accounts for the phone's video: the phone sends no more while acks are owed.
     ov: &'a mut Overlay,
     plain: &'a mut Vec<u8>,
+    /// The car's own goodbye, to be said once the phone is ready for it.
+    bye: Option<Vec<u8>>,
 }
 
 /// Presses the car's Navigation key for the phone and gives Android Auto [`MAP_WAIT`] to switch to the map, so the session
@@ -857,16 +1060,12 @@ fn nav_key(down: bool, ts: u64) -> Result<Vec<u8>> {
     let mut r = InputReport::new();
     r.set_timestamp(ts);
     r.key_event.mut_or_insert_default().keys.push(key);
-    let mut msg = (INPUT_MESSAGE_INPUT_REPORT as u16).to_be_bytes().to_vec();
-    r.write_to_vec(&mut msg)?;
-    Ok(msg)
+    encode(INPUT_MESSAGE_INPUT_REPORT as u16, &r)
 }
 
 /// `[BYEBYE_RESPONSE id][ByeByeResponse]`.
 fn bye_response() -> Result<Vec<u8>> {
-    let mut msg = BYE_RESPONSE.to_be_bytes().to_vec();
-    ByeByeResponse::new().write_to_vec(&mut msg)?;
-    Ok(msg)
+    encode(BYE_RESPONSE, &ByeByeResponse::new())
 }
 
 /// Queues for the phone, in the vanished car's name, the acks its video is owed.
@@ -982,10 +1181,14 @@ async fn say_goodbye(g: &mut Gone<'_>, cause: &str) {
 /// The goodbye, then [`read_until_bye`] for the phone's answer.
 async fn goodbye_and_wait(g: &mut Gone<'_>) -> Result<Option<u16>> {
     settle(g)?;
-    let mut req = ByeByeRequest::new();
-    req.set_reason(ByeByeReason::USER_SELECTION);
-    let mut msg = BYE_REQUEST.to_be_bytes().to_vec();
-    req.write_to_vec(&mut msg)?;
+    let msg = match g.bye.take() {
+        Some(msg) => msg,
+        None => {
+            let mut req = ByeByeRequest::new();
+            req.set_reason(ByeByeReason::USER_SELECTION);
+            encode(BYE_REQUEST, &req)?
+        }
+    };
     put(
         &mut g.phone.tls,
         &mut g.phone.out,
@@ -1040,7 +1243,9 @@ mod tests {
         MESSAGE_CHANNEL_OPEN_REQUEST, MESSAGE_CHANNEL_OPEN_RESPONSE,
         MESSAGE_SERVICE_DISCOVERY_RESPONSE,
     };
-    use crate::protos::{ChannelOpenRequest, Service, ServiceDiscoveryResponse};
+    use crate::protos::{
+        ChannelOpenRequest, ChannelOpenResponse, MessageStatus, Service, ServiceDiscoveryResponse,
+    };
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream as StdStream};
     use std::path::PathBuf;
@@ -1049,6 +1254,8 @@ mod tests {
     const VERSION_REQ: &[u8] = &[0, 1, 0, 1, 0, 7];
     const VERSION_RESP: &[u8] = &[0, 2, 0, 1, 0, 7, 0, 0];
     const AUTH: &[u8] = &[0, 4, 8, 0];
+    /// Flags of a message in one frame.
+    const ONE: u8 = ENCRYPTED | FIRST | LAST;
     // AUTH_COMPLETE (type 4) with AuthResponse{status: -3} — the real car's rejection payload.
     const AUTH_FAIL: &[u8] = &[
         0, 4, 0x08, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
@@ -1068,6 +1275,26 @@ mod tests {
                 tls,
                 inb: Vec::new(),
             }
+        }
+
+        /// The fake phone, past the car's AUTH_COMPLETE.
+        fn phone(sock: StdStream) -> Self {
+            let mut p = Self::new(sock, tls::server(&certs()).unwrap());
+            assert_eq!(p.recv().1, VERSION_REQ);
+            p.send(0, FIRST | LAST, 0, VERSION_RESP);
+            p.handshake();
+            assert_eq!(p.recv().1, AUTH);
+            p
+        }
+
+        /// The fake car, past its AUTH_COMPLETE.
+        fn car(sock: StdStream) -> Self {
+            let mut c = Self::new(sock, tls::client(&certs()).unwrap());
+            c.send(0, FIRST | LAST, 0, VERSION_REQ);
+            assert_eq!(c.recv().1, VERSION_RESP);
+            c.handshake();
+            c.send(0, FIRST | LAST, 0, AUTH);
+            c
         }
 
         fn send(&mut self, ch: u8, flags: u8, total: u32, data: &[u8]) {
@@ -1236,19 +1463,8 @@ mod tests {
         let proxy = thread::spawn(move || {
             crate::run(phone_sock, car_sock, &certs(), opts, false, None, nav)
         });
-        let phone = thread::spawn(move || {
-            let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
-            assert_eq!(p.recv().1, VERSION_REQ);
-            p.send(0, FIRST | LAST, 0, VERSION_RESP);
-            p.handshake();
-            assert_eq!(p.recv().1, AUTH);
-            phone(&mut p);
-        });
-        let mut c = Peer::new(car_peer, tls::client(&certs()).unwrap());
-        c.send(0, FIRST | LAST, 0, VERSION_REQ);
-        assert_eq!(c.recv().1, VERSION_RESP);
-        c.handshake();
-        c.send(0, FIRST | LAST, 0, AUTH);
+        let phone = thread::spawn(move || phone(&mut Peer::phone(phone_peer)));
+        let mut c = Peer::car(car_peer);
         car(&mut c);
         // A graceful close: the car's last message gets through, then the proxy sees EOF. Unread data at close would make
         // it a reset instead, which may lose that message.
@@ -1313,15 +1529,21 @@ mod tests {
     /// vanished car first presses it, then, after the map window, says goodbye.
     #[test]
     fn vanished_car_leaves_to_map() {
-        leaves_to_map(false, false);
+        leaves_to_map(false, false, false);
         // A car with its own Navigation key: the key is pressed, the binding request is the phone's as is
-        leaves_to_map(true, false);
+        leaves_to_map(true, false, false);
         // A binding request in two frames is collected, so that the key is kept out of it all the same
-        leaves_to_map(false, true);
-        leaves_to_map(true, true);
+        leaves_to_map(false, true, false);
+        leaves_to_map(true, true, false);
     }
 
-    fn leaves_to_map(car_has_nav: bool, split: bool) {
+    /// The same when the car says goodbye before leaving: it is answered at once, the phone gets its goodbye last.
+    #[test]
+    fn departing_car_leaves_to_map() {
+        leaves_to_map(false, false, true);
+    }
+
+    fn leaves_to_map(car_has_nav: bool, split: bool, car_bye: bool) {
         let nav = KeyCode::KEYCODE_NAVIGATION as i32;
         let home = KeyCode::KEYCODE_HOME as i32;
         let mut sdr = ServiceDiscoveryResponse::new();
@@ -1349,6 +1571,9 @@ mod tests {
             m
         };
         let bound = binding(vec![home, nav]);
+        // Not the reason the proxy gives itself
+        let departing = [&BYE_REQUEST.to_be_bytes()[..], &[0x08, 0x02]].concat();
+        let farewell = departing.clone();
         let phone = move |p: &mut Peer| {
             let (_, m) = p.recv();
             let got = ServiceDiscoveryResponse::parse_from_bytes(&m[2..]).unwrap();
@@ -1386,6 +1611,7 @@ mod tests {
             p.send(5, ENCRYPTED | FIRST | LAST, 0, b"\x00\x00frame");
             let (h, m) = p.recv();
             assert_eq!((h.ch, id(&m)), (0, BYE_REQUEST));
+            assert_eq!(m == departing, car_bye);
             // Not right away: after the map window (with room for a slow runner)
             assert!(released.elapsed() >= MAP_WAIT / 2);
             p.send(0, ENCRYPTED | FIRST | LAST, 0, &BYE_RESPONSE.to_be_bytes());
@@ -1407,6 +1633,10 @@ mod tests {
             // Relayed as the phone sent it when there was nothing to take out, else whole
             assert_eq!(h.flags & MASK == FIRST, split && car_has_nav);
             assert_eq!(c.recv().1, b"\x00\x0bpong");
+            if car_bye {
+                c.send(0, ENCRYPTED | FIRST | LAST, 0, &farewell);
+                assert_eq!(id(&c.recv().1), BYE_RESPONSE);
+            }
         };
         session(
             Opts::from_flags(0, crate::patch::FLAG_LEAVE_TO_MAP),
@@ -1569,6 +1799,186 @@ mod tests {
         session(Opts::default(), phone, car).unwrap();
     }
 
+    /// Runs a session whose phone can restart: the fake phone's script accepts each connection itself.
+    fn restartable(
+        phone: impl FnOnce(TcpListener) + Send + 'static,
+        car: impl FnOnce(Peer),
+    ) -> Result<()> {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let phone_sock = StdStream::connect(server.local_addr().unwrap()).unwrap();
+        let (car_peer, car_sock) = pair();
+        let proxy = thread::spawn(move || {
+            crate::run(
+                phone_sock,
+                car_sock,
+                &certs(),
+                Opts::default(),
+                false,
+                None,
+                None,
+            )
+        });
+        let phone = thread::spawn(move || phone(server));
+        car(Peer::car(car_peer));
+        phone.join().unwrap();
+        proxy.join().unwrap()
+    }
+
+    /// Android Auto dies mid-session and restarts: the car's session goes on with the new one, which gets the car's
+    /// earlier answers, while the car sees neither its handshake nor a second opening of a channel.
+    #[test]
+    fn restarted_phone_keeps_the_car() {
+        const CTL: u8 = ONE | CONTROL;
+        const START: &[u8] = b"\x80\x01\x08\x01\x10\x00";
+        const STOP: &[u8] = b"\x80\x02";
+        const OPENED: &[u8] = b"\x00\x08\x08\x00";
+        const PING: &[u8] = b"\x00\x0b\x08\x2a";
+        const MIC_ON: &[u8] = b"\x80\x05\x08\x01";
+        const MIC_OFF: &[u8] = b"\x80\x05\x08\x00";
+        // Not a CHANNEL_OPEN_REQUEST without the control flag
+        const DATA: &[u8] = b"\x00\x07data";
+        let open = |ch: u8| [0, 7, 8, 0, 16, ch];
+        let mut sdr = ServiceDiscoveryResponse::new();
+        for ch in [5, 7] {
+            let mut s = Service::new();
+            s.set_id(ch);
+            s.media_sink_service.mut_or_insert_default();
+            sdr.services.push(s);
+        }
+        let mut mic = Service::new();
+        mic.set_id(9);
+        mic.media_source_service.mut_or_insert_default();
+        sdr.services.push(mic);
+        let sdr = encode(MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16, &sdr).unwrap();
+        let expected = sdr.clone();
+        let mut refused = ChannelOpenResponse::new();
+        refused.set_status(MessageStatus::STATUS_INVALID_CHANNEL);
+        let refused = encode(MESSAGE_CHANNEL_OPEN_RESPONSE as u16, &refused).unwrap();
+        let refusal = refused.clone();
+
+        let phone = move |server: TcpListener| {
+            let start = || {
+                let mut p = Peer::phone(server.accept().unwrap().0);
+                p.send(0, ONE, 0, b"\x00\x05");
+                assert_eq!(p.recv().1, expected);
+                p.send(5, CTL, 0, &open(5));
+                let (h, m) = p.recv();
+                assert_eq!((h.ch, h.flags, &m[..]), (5, CTL, OPENED));
+                p.send(7, CTL, 0, &open(7));
+                p
+            };
+            let mut p = start();
+            assert_eq!(p.recv().1, refusal);
+            p.send(5, ONE, 0, START);
+            // Dies before the car's answer to this
+            p.send(9, CTL, 0, &open(9));
+            p.send(9, ONE, 0, MIC_ON);
+            // Dies in the middle of a message
+            p.send(5, ENCRYPTED | FIRST, 100, &[1; 40]);
+            drop(p);
+            let mut p = start();
+            assert_eq!(p.recv().1, OPENED);
+            let (h, m) = p.recv();
+            assert_eq!((h.ch, &m[..]), (5, &b"\x80\x04fresh"[..]));
+            p.send(9, CTL, 0, &open(9));
+            let (h, m) = p.recv();
+            assert_eq!((h.ch, &m[..]), (9, OPENED));
+            p.send(5, ONE, 0, DATA);
+            p.send(3, ONE, 0, b"\x00\x0bpong");
+            assert_eq!(id(&p.recv().1), BYE_REQUEST);
+            p.send(0, ONE, 0, &BYE_RESPONSE.to_be_bytes());
+            expect_eof(&mut p);
+        };
+        let car = |mut c: Peer| {
+            assert_eq!(c.recv().1, b"\x00\x05");
+            c.send(0, ONE, 0, &sdr);
+            assert_eq!(c.recv().1, open(5));
+            c.send(5, CTL, 0, OPENED);
+            assert_eq!(c.recv().1, open(7));
+            c.send(7, CTL, 0, &refused);
+            assert_eq!(c.recv().1, START);
+            assert_eq!(c.recv().1, open(9));
+            assert_eq!(c.recv().1, MIC_ON);
+            assert_eq!(c.recv().1, [1; 40]);
+            // The phone is gone: its message is completed, its media stopped, the car's ping answered
+            let (h, m) = c.recv();
+            assert_eq!((h.ch, h.flags, m), (5, ENCRYPTED | LAST, vec![0; 60]));
+            assert_eq!(c.recv().1, STOP);
+            let (h, m) = c.recv();
+            assert_eq!((h.ch, &m[..]), (9, MIC_OFF));
+            c.send(9, CTL, 0, OPENED);
+            c.send(5, ONE, 0, b"\x80\x04stale");
+            c.send(0, ONE, 0, PING);
+            let (h, m) = c.recv();
+            assert_eq!((h.ch, &m[..]), (0, &b"\x00\x0c\x08\x2a"[..]));
+            // Of the new phone the car sees only what is new to it, the channel it refused included
+            let (h, m) = c.recv();
+            assert_eq!((h.ch, &m[..]), (7, &open(7)[..]));
+            c.send(7, CTL, 0, OPENED);
+            c.send(5, ONE, 0, b"\x80\x04fresh");
+            let (h, m) = c.recv();
+            assert_eq!((h.ch, &m[..]), (5, DATA));
+            assert_eq!(c.recv().1, b"\x00\x0bpong");
+        };
+        restartable(phone, car).unwrap();
+    }
+
+    /// An empty ServiceDiscoveryResponse: enough for the car's session to be resumable.
+    const SDR: &[u8] = &[0, 6];
+
+    /// A restarted phone that drops out of the handshake is not reported as a used-up server.
+    #[test]
+    fn restarted_phone_fails_the_handshake() {
+        let phone = |server: TcpListener| {
+            assert_eq!(Peer::phone(server.accept().unwrap().0).recv().1, SDR);
+            let mut p = Peer::new(server.accept().unwrap().0, tls::server(&certs()).unwrap());
+            assert_eq!(p.recv().1, VERSION_REQ);
+        };
+        let car = |mut c: Peer| {
+            c.send(0, ONE, 0, SDR);
+            expect_eof(&mut c);
+        };
+        let err = restartable(phone, car).unwrap_err();
+        assert_eq!(err.to_string(), "phone disconnected during its restart");
+    }
+
+    /// A phone that dies again right after its restart is not waited for once more.
+    #[test]
+    fn phone_restarts_once() {
+        let phone = |server: TcpListener| {
+            assert_eq!(Peer::phone(server.accept().unwrap().0).recv().1, SDR);
+            let mut p = Peer::phone(server.accept().unwrap().0);
+            p.send(0, ONE, 0, b"\x00\x05");
+            assert_eq!(p.recv().1, SDR);
+            drop(p);
+            server.set_nonblocking(true).unwrap();
+            thread::sleep(RESTART_PAUSE + RESTART_POLL);
+            assert_eq!(server.accept().unwrap_err().kind(), WouldBlock);
+        };
+        let car = |mut c: Peer| {
+            c.send(0, ONE, 0, SDR);
+            expect_eof(&mut c);
+        };
+        restartable(phone, car).unwrap();
+    }
+
+    /// The car says goodbye while the phone is being waited for: it is answered and the session ends.
+    #[test]
+    fn car_leaves_during_phone_restart() {
+        let phone = |server: TcpListener| {
+            assert_eq!(Peer::phone(server.accept().unwrap().0).recv().1, SDR);
+        };
+        let car = |mut c: Peer| {
+            c.send(0, ONE, 0, SDR);
+            // The phone's death has been noticed, the wait is not over
+            thread::sleep(RESTART_PAUSE / 2);
+            c.send(0, ONE, 0, &bye_request());
+            assert_eq!(id(&c.recv().1), BYE_RESPONSE);
+            expect_eof(&mut c);
+        };
+        restartable(phone, car).unwrap();
+    }
+
     /// The navigation status channel is declared to the phone and answered by the proxy; its messages go to the app, and
     /// nothing of it reaches the car.
     #[test]
@@ -1647,6 +2057,7 @@ mod tests {
                 .services
                 .iter()
                 .all(|s| s.navigation_status_service.is_none()));
+            p.send(3, ONE, 0, b"\x00\x0bpong");
             assert_eq!(id(&p.recv().1), BYE_REQUEST);
             p.send(0, ENCRYPTED | FIRST | LAST, 0, &BYE_RESPONSE.to_be_bytes());
             expect_eof(p);
@@ -1661,6 +2072,8 @@ mod tests {
                 .to_vec();
             sdr.write_to_vec(&mut m).unwrap();
             c.send(0, ENCRYPTED | FIRST | LAST, 0, &m);
+            // Leaves only once the phone is up
+            assert_eq!(c.recv().1, b"\x00\x0bpong");
         };
         let opts = Opts {
             nav_hud: true,
@@ -1758,6 +2171,7 @@ mod tests {
                 &mut dst,
                 &mut Vec::new(),
                 &mut ov,
+                &mut Resume::default(),
             )
         })
     }

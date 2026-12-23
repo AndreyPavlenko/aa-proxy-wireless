@@ -42,7 +42,7 @@ const SDR: u16 = MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16;
 const DEADLINE: Duration = Duration::from_secs(3);
 const COOLDOWN: Duration = Duration::from_secs(1);
 const WINDOW: Duration = Duration::from_secs(4);
-const MAX_AU: usize = 8 << 20;
+pub const MAX_AU: usize = 8 << 20;
 /// An AU in the transcoder longer than this means it stalled.
 const STALL: Duration = Duration::from_secs(1);
 /// Minimal input pts step; outputs between steps are redraws.
@@ -304,6 +304,14 @@ impl Overlay {
     /// is dropped and acked in the car's name. When the car gives the screen back, a toggle gets a key frame for it.
     pub fn set_keep_screen(&mut self, on: bool) {
         self.keep = on;
+    }
+
+    /// The phone restarted: its video starts over; the codec and the setting stay.
+    pub fn restart(&mut self) {
+        self.halt();
+        let keep = self.keep;
+        *self = Self::new(self.codec.take());
+        self.keep = keep;
     }
 
     /// Completes when outputs or a want change are pending.

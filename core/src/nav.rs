@@ -113,6 +113,14 @@ impl Nav {
         self.ch = ch;
     }
 
+    /// The phone restarted: what it said so far no longer holds.
+    pub fn restart(&mut self) {
+        self.partial = None;
+        if self.ch.is_some() {
+            self.deliver(RESET, None);
+        }
+    }
+
     /// One phone->car frame on the channel (never relayed). Returns a reply for the phone: its frame flags and message.
     /// A message that cannot be used (oversized, truncated, a continuation without its first frame) is dropped up to the
     /// next first frame: the channel is the proxy's own, not worth the session.

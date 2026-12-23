@@ -49,6 +49,9 @@ class ProxyService : Service() {
 
 		// A session ending this fast on the phone side is usually a Gearhead :projection crash at startup
 		private const val EARLY_DROP_MS = 5_000L
+
+		// Refused connections, 1 s apart, before the server counts as not running: after a crash it is back in 1-2 s
+		private const val HUS_RETRIES = 3
 		private const val ACTION_ABSENT = "me.aap.aaproxy.ABSENT"
 
 		// One session against a test head unit at host:port (EXTRA_TARGET), skipping Bluetooth and Wi-Fi
@@ -202,6 +205,7 @@ class ProxyService : Service() {
 
 	// Session thread only: whether the "head unit server is not running" alert is shown
 	// Android kills the idle server's process; without the alert the session waits silently until the car gives up
+	// Only the user can start the server, so its settings are opened too; the notification remains if Android blocks that
 	private fun husAlert(down: Boolean) {
 		synchronized(open) {
 			if (stopped || down == _husDown.value) return
@@ -224,6 +228,9 @@ class ProxyService : Service() {
 					PendingIntent.getActivity(this, 1, aaSettings(), PendingIntent.FLAG_IMMUTABLE)
 				).build()
 		synchronized(open) { if (!stopped) nm.notify(HUS_NOTIFICATION, n) }
+		// Allowed from the background for an app with an associated companion device
+		runCatching { startActivity(aaSettings().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+			.onFailure { Log.w(TAG, "Android Auto settings not opened", it) }
 	}
 
 	private fun <T : Closeable> track(c: T): T {
@@ -335,7 +342,8 @@ class ProxyService : Service() {
 				// A used-up server accepts but never answers
 				val stale =
 					err != null && (
-						err.startsWith("phone: no data") || err == "phone disconnected during handshake" ||
+						err.startsWith("phone: no data") || err.startsWith("phone: no answer") ||
+							err == "phone disconnected during handshake" ||
 							err.endsWith("phone sent no version response")
 						)
 				status(err?.let { "Error: $it" + if (stale) " (restart the head unit server)" else "" } ?: "Stopped")
@@ -452,12 +460,13 @@ class ProxyService : Service() {
 	/** Connects to Android Auto's head unit server, waiting for it; exactly once per session. */
 	private fun headUnitServer(): Socket {
 		status("Waiting for Android Auto head unit server")
+		var refused = 0
 		while (true) {
 			try {
 				return track(Socket(InetAddress.getLoopbackAddress(), 5277).apply { tcpNoDelay = true })
 					.also { husAlert(false) }
 			} catch (_: ConnectException) {
-				husAlert(true)
+				if (++refused >= HUS_RETRIES) husAlert(true)
 				if (stop.await(1, TimeUnit.SECONDS)) throw IOException("Stopped")
 			}
 		}

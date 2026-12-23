@@ -12,6 +12,7 @@ pub mod nav;
 pub mod overlay;
 pub mod patch;
 mod proxy;
+mod resume;
 mod tls;
 
 pub use patch::Opts;
