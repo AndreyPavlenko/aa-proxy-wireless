@@ -109,14 +109,33 @@ internal class Transcoder(
 	private var surf = EGL14.EGL_NO_SURFACE
 	private lateinit var oes: Prog
 	private lateinit var tex: Prog
+	private val texIds = IntArray(3)
 	private val stM = FloatArray(16)
 	private val rect = FloatArray(4)
+	private val cursorRect = FloatArray(4)
 	private var drawn: Overlay.Image? = null
+	private var drawnCursor: Overlay.Cursor? = null
 	private var uploaded: Bitmap? = null
+	private var uploadedCursor: Bitmap? = null
 	private var lastTs = -1L
+	private var lastRealTs = 0L
+	private var lastRealNs = 0L
+	private var lastDrawNs = 0L
+	private var redrawPending = false
 
 	// Last presentation time, ns
 	private var pres = 0L
+
+	private val redrawRun = Runnable {
+		redrawPending = false
+		guard {
+			if (lastTs >= 0 && (Overlay.image !== drawn || Overlay.cursor != drawnCursor)) {
+				val nowNs = System.nanoTime()
+				val wallTarget = lastRealTs + (nowNs - lastRealNs - 10_000_000L).coerceAtLeast(1_000L)
+				draw(maxOf(pres + 1_000L, wallTarget))
+			}
+		}
+	}
 
 	init {
 		handler.post {
@@ -222,13 +241,15 @@ internal class Transcoder(
 				)
 				oes = prog("#extension GL_OES_EGL_image_external : require\n" + fs("samplerExternalOES"))
 				tex = prog(fs("sampler2D"))
-				val ids = IntArray(2)
-				GLES20.glGenTextures(2, ids, 0)
-				GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, ids[0])
-				GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ids[1])
-				GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-				GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-				GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+				GLES20.glGenTextures(3, texIds, 0)
+				GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texIds[0])
+				for (i in 1..2) {
+					GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texIds[i])
+					GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+					GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+					GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+					GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+				}
 				GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, QUAD)
 				GLES20.glEnableVertexAttribArray(0)
 				GLES20.glViewport(0, 0, width, height)
@@ -236,7 +257,7 @@ internal class Transcoder(
 				GLES20.glEnable(GLES20.GL_BLEND)
 				GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
 
-				val st = SurfaceTexture(ids[0]).onStop { it.release() }
+				val st = SurfaceTexture(texIds[0]).onStop { it.release() }
 				st.setDefaultBufferSize(width, height)
 				st.setOnFrameAvailableListener(this, handler)
 				val out = Surface(st).onStop { it.release() }
@@ -333,15 +354,32 @@ internal class Transcoder(
 			// Already latched by an earlier callback: re-encoding it would duplicate a pts
 			if (ts == lastTs) return
 			lastTs = ts
+			lastRealTs = ts
+			lastRealNs = System.nanoTime()
 			st.getTransformMatrix(stM)
-			draw(ts)
+			draw(maxOf(ts, pres + 1_000L))
 		}
 	}
 
 	/** Any thread: re-encodes the latched frame with the current image, as the phone sends no frames for a static screen. */
 	fun redraw() {
-		// pts 1 µs after the last frame; Rust spaces input pts by 1 ms and treats the output as unmatched
-		handler.post { guard { if (lastTs >= 0 && Overlay.image !== drawn) draw(pres + 1000) } }
+		handler.post {
+			if (!redrawPending) {
+				redrawPending = true
+				handler.post(redrawRun)
+			}
+		}
+	}
+
+	/** Any thread: paces cursor-only redraws on the GL thread (~60 fps) to avoid racing or flooding static screens. */
+	fun redrawCursor() {
+		handler.post {
+			if (redrawPending) return@post
+			redrawPending = true
+			val elapsedMs = (System.nanoTime() - lastDrawNs) / 1_000_000L
+			val delay = (16L - elapsedMs).coerceAtLeast(0L)
+			if (delay == 0L) handler.post(redrawRun) else handler.postDelayed(redrawRun, delay)
+		}
 	}
 
 	private fun draw(ts: Long) {
@@ -351,8 +389,11 @@ internal class Transcoder(
 			drawn = img
 			img?.let {
 				val b = it.bitmap
-				if (b !== uploaded) GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, b, 0)
-				uploaded = b
+				if (b !== uploaded) {
+					GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texIds[1])
+					GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, b, 0)
+					uploaded = b
+				}
 				val s = minOf(1f, vw.toFloat() / b.width, vh.toFloat() / b.height)
 				val bw = b.width * s
 				val bh = b.height * s
@@ -366,10 +407,40 @@ internal class Transcoder(
 				Overlay.drawn(it)
 			}
 		}
-		if (img != null) tex.draw(FLIP, rect)
+		if (img != null) {
+			GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texIds[1])
+			tex.draw(FLIP, rect)
+		}
+		val cur = Overlay.cursor
+		if (cur != drawnCursor) {
+			drawnCursor = cur
+			cur?.let { c ->
+				Overlay.cursorBitmap()?.let { b ->
+					if (b !== uploadedCursor) {
+						GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texIds[2])
+						GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, b, 0)
+						uploadedCursor = b
+					}
+					val scale = (minOf(vw, vh) / 720f).coerceIn(0.6f, 2.0f) * if (c.pressed) 0.88f else 1f
+					val bw = b.width * scale
+					val bh = b.height * scale
+					val l = vx + c.x * vw - 3f * scale
+					val t = vy + c.y * vh - 3f * scale
+					cursorRect[0] = l / width * 2 - 1
+					cursorRect[1] = 1 - (t + bh) / height * 2
+					cursorRect[2] = (l + bw) / width * 2 - 1
+					cursorRect[3] = 1 - t / height * 2
+				}
+			}
+		}
+		if (cur != null && uploadedCursor != null) {
+			GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texIds[2])
+			tex.draw(FLIP, cursorRect)
+		}
 		EGLExt.eglPresentationTimeANDROID(dpy, surf, ts)
 		EGL14.eglSwapBuffers(dpy, surf)
 		pres = ts
+		lastDrawNs = System.nanoTime()
 	}
 
 	private fun feed(i: Int, au: ByteBuffer, pts: Long, flags: Int) {

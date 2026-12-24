@@ -72,6 +72,8 @@ pub trait Codec {
     fn stop(&mut self);
     /// The car's video geometry became known or changed.
     fn screen(&mut self, _size: (i32, i32), _view: [i32; 4], _dpi: i32) {}
+    /// Updates the virtual mouse pointer drawn over the video stream.
+    fn cursor(&mut self, _visible: bool, _x: f32, _y: f32, _pressed: bool) {}
 }
 
 #[derive(Default)]
@@ -188,11 +190,16 @@ pub(crate) struct Overlay {
     window: Instant,
     bytes: usize,
     bitrate: i32,
+    measured: bool,
     /// Whole messages queued to the car and to the phone.
     car: Vec<Vec<u8>>,
     phone: Vec<Vec<u8>>,
     /// Keep the screen from the phone while the car shows its own (`set_keep_screen`).
     keep: bool,
+    /// Keep the transcoder active from media start without dynamic focus-toggle switching (mouse pointer mode).
+    always: bool,
+    /// Backoff deadline before retrying transcoding after a latched failure in `always` mode.
+    retry_at: Option<Instant>,
     /// The phone's video media session runs (START..STOP).
     started: bool,
     /// The car shows its own screen and the phone does not know: phone video is dropped and acked here.
@@ -228,6 +235,13 @@ fn projected(f: VideoFocusMode) -> bool {
         f,
         VIDEO_FOCUS_PROJECTED | VIDEO_FOCUS_PROJECTED_NO_INPUT_FOCUS
     )
+}
+
+/// Resolution/fps-scaled initial bitrate before `State::Pass` has measured one (8 Mbps at 1080p30).
+fn default_bitrate((w, h): (i32, i32), fps: i32) -> i32 {
+    let pixels_per_s = i64::from(w.max(1)) * i64::from(h.max(1)) * i64::from(fps.max(1));
+    let scaled = 8_000_000_i64 * pixels_per_s / (1920 * 1080 * 30);
+    scaled.clamp(i64::from(RATES.0), i64::from(RATES.1)) as i32
 }
 
 fn has_sps(au: &[u8]) -> bool {
@@ -286,9 +300,12 @@ impl Overlay {
             window: now,
             bytes: 0,
             bitrate: 8_000_000,
+            measured: false,
             car: Vec::new(),
             phone: Vec::new(),
             keep: false,
+            always: false,
+            retry_at: None,
             started: false,
             blind: false,
             back: None,
@@ -306,12 +323,32 @@ impl Overlay {
         self.keep = on;
     }
 
-    /// The phone restarted: its video starts over; the codec and the setting stay.
+    /// The phone restarted: its video starts over; the codec and the settings stay.
     pub fn restart(&mut self) {
         self.halt();
-        let keep = self.keep;
+        let (keep, always) = (self.keep, self.always);
         *self = Self::new(self.codec.take());
         self.keep = keep;
+        self.always = always;
+    }
+
+    /// Keeps the transcoder active from `MEDIA_MESSAGE_START` without dynamic focus-toggle switching
+    /// on cursor show/hide (continuous transcoding for touchpad mouse pointer mode).
+    pub fn set_always(&mut self, on: bool) {
+        self.always = on;
+    }
+
+    /// Updates the virtual mouse pointer on the platform compositor.
+    pub fn set_cursor(&mut self, visible: bool, x: f32, y: f32, pressed: bool) {
+        if let Some(c) = self.codec.as_mut() {
+            c.cursor(visible, x, y, pressed);
+        }
+    }
+
+    /// Current parsed video frame size and visible viewport, once SPS/PPS has been seen.
+    pub fn geometry(&self) -> Option<((i32, i32), [i32; 4])> {
+        let (size, view, _) = self.screen;
+        (size.0 > 0 && size.1 > 0).then_some((size, view))
     }
 
     /// Completes when outputs or a want change are pending.
@@ -552,8 +589,14 @@ impl Overlay {
             }
             _ => {}
         }
-        let want = WANT.load(Relaxed);
-        self.latched &= want;
+        let want = self.want_active();
+        if !want {
+            self.latched = false;
+            self.retry_at = None;
+        } else if self.latched && self.always && self.retry_at.is_some_and(|t| now >= t) {
+            self.latched = false;
+            self.retry_at = None;
+        }
         match self.state {
             State::Pass if self.wanted() => {
                 info!("overlay: switching in");
@@ -567,6 +610,7 @@ impl Overlay {
                         // bits/s x 5/4
                         let rate = self.bytes as f64 * 10.0 / e.as_secs_f64();
                         self.bitrate = (rate as i32).clamp(RATES.0, RATES.1);
+                        self.measured = true;
                     }
                     self.window = now;
                     self.bytes = 0;
@@ -651,12 +695,29 @@ impl Overlay {
         (n > 0 && self.video.is_some()).then(|| self.ack(n))
     }
 
+    fn want_active(&self) -> bool {
+        self.always || WANT.load(Relaxed)
+    }
+
     fn wanted(&self) -> bool {
-        WANT.load(Relaxed)
+        self.want_active()
+            && self.started
             && !self.latched
             && self.video.is_some()
             && self.h264
             && !self.cfg.is_empty()
+            && projected(self.focus)
+            && self.codec.is_some()
+            && !self.blind
+    }
+
+    /// True when `always` mode can enter `State::Starting` directly at `MEDIA_MESSAGE_START`
+    /// (before `CODEC_CONFIG` populates `self.cfg`, since `START` is immediately followed by `CODEC_CONFIG` + IDR).
+    fn can_start_always(&self) -> bool {
+        self.always
+            && !self.latched
+            && self.video.is_some()
+            && self.h264
             && projected(self.focus)
             && self.codec.is_some()
             && !self.blind
@@ -718,12 +779,16 @@ impl Overlay {
                 self.session = s.session_id();
                 self.index = s.configuration_index() as usize;
                 self.started = true;
+                if self.always {
+                    self.latched = false;
+                    self.retry_at = None;
+                }
                 // A fresh media session sends a config and a key frame by itself: asked again only if they do not come.
                 if let Some((_, retried)) = self.back {
                     self.back = Some((Ask::Later, retried));
                 }
                 // A fresh media session sends CODEC_CONFIG and an IDR by itself.
-                if self.state == State::Pass && self.wanted() {
+                if self.state == State::Pass && (self.wanted() || self.can_start_always()) {
                     info!("overlay: switching in at media start");
                     self.starting(Instant::now());
                 }
@@ -789,16 +854,27 @@ impl Overlay {
     }
 
     fn switch_in(&mut self, msg: Vec<u8>) {
+        if self.cfg.is_empty() || self.size.0 <= 0 || self.size.1 <= 0 {
+            warn!("overlay: no SPS/PPS cached at switch_in, passing through");
+            self.abort(false);
+            self.car.push(msg);
+            return;
+        }
         let gen = GEN.fetch_add(1, Relaxed);
         let (fps, view, _) = self.view();
         let (w, h) = self.size;
+        let bitrate = if self.measured {
+            self.bitrate
+        } else {
+            default_bitrate(self.size, fps)
+        };
         // The decoder must not hold frames for reordering.
         let mut cfg = Vec::new();
         h264::zero_latency(&self.cfg, &mut cfg, u8::MAX);
         if !self
             .codec
             .as_mut()
-            .is_some_and(|c| c.start(gen, &cfg, self.size, fps, self.bitrate, view))
+            .is_some_and(|c| c.start(gen, &cfg, self.size, fps, bitrate, view))
         {
             warn!("overlay: transcoder start failed");
             self.abort(true);
@@ -807,7 +883,7 @@ impl Overlay {
         }
         info!(
             "overlay: transcoding {w}x{h} {fps} fps {} kbit/s",
-            self.bitrate / 1000
+            bitrate / 1000
         );
         self.gen = gen;
         self.state = State::Active;
@@ -865,7 +941,9 @@ impl Overlay {
     fn switch_back(&mut self, msg: Vec<u8>) {
         info!("overlay: passing through");
         self.halt();
-        self.latched |= self.state == State::Recover;
+        if self.state == State::Recover {
+            self.latch();
+        }
         self.car.extend(self.held.take());
         let au = &msg[HDR..];
         self.car.push(if has_sps(au) {
@@ -879,8 +957,17 @@ impl Overlay {
     /// Gives up switching in.
     fn abort(&mut self, latch: bool) {
         self.car.extend(self.held.take());
-        self.latched |= latch;
+        if latch {
+            self.latch();
+        }
         self.pass();
+    }
+
+    fn latch(&mut self) {
+        self.latched = true;
+        if self.always {
+            self.retry_at = Some(Instant::now() + DEADLINE);
+        }
     }
 
     fn hold(&mut self, msg: Vec<u8>) {
@@ -2115,5 +2202,86 @@ mod tests {
         ov.car(0, &mut encode(SDR, &sdr));
         let fps: Vec<i32> = ov.configs.iter().map(|c| c.0).collect();
         assert_eq!(fps, [60, 30]);
+    }
+
+    #[test]
+    fn always_mode_starts_at_media_start_and_recovers_after_latch() {
+        let serial = lock(&SERIAL);
+        want(false);
+        let fake = Fake::default();
+        let mut t = T {
+            calls: fake.calls.clone(),
+            fail: fake.fail.clone(),
+            ov: Overlay::new(Some(Box::new(fake))),
+            now: Instant::now(),
+            car: Vec::new(),
+            phone: Vec::new(),
+            fwd: Vec::new(),
+            sent: 0,
+            acked: 0,
+            hu: 0,
+            _serial: serial,
+        };
+        t.ov.set_always(true);
+        let mut sdr = ServiceDiscoveryResponse::new();
+        let mut s = Service::new();
+        s.set_id(CH.into());
+        let sink = s.media_sink_service.mut_or_insert_default();
+        sink.set_display_type(DisplayType::DISPLAY_TYPE_MAIN);
+        let mut c = VideoConfiguration::new();
+        c.set_frame_rate(VideoFrameRateType::VIDEO_FPS_30);
+        c.set_height_margin(360);
+        sink.video_configs.push(c);
+        sdr.services.push(s);
+        assert!(t.ov.car(0, &mut encode(SDR, &sdr)));
+        let mut setup = Setup::new();
+        setup.set_type(MediaCodecType::MEDIA_CODEC_VIDEO_H264_BP);
+        t.send(&encode(SETUP, &setup));
+        t.start();
+        t.car.clear();
+
+        // Phone sends CODEC_CONFIG then IDR right after START.
+        t.send(&cfg(&params()));
+        t.send(&data(1, &idr()));
+        match &t.calls()[..] {
+            [Call::Start(gen, _, (1920, 1080), 30, 8_000_000, [0, 180, 1920, 720]), Call::Input(_, i0, true)] =>
+            {
+                t.out(*gen, &params(), 0, PARAMS);
+                t.out(*gen, &idr(), *i0, KEY);
+            }
+            c => panic!("unexpected calls: {c:?}"),
+        }
+        assert_eq!(t.toggles(), 0);
+        t.settle(0);
+
+        // If transcoder start fails once, always mode latches briefly then recovers after DEADLINE.
+        t.send(&encode(STOP, &Stop::new()));
+        assert_eq!(t.calls(), [Call::Stop]);
+        t.fail.set(true);
+        t.start();
+        t.send(&cfg(&params()));
+        t.send(&data(2, &idr()));
+        assert!(t.ov.latched);
+        t.fail.set(false);
+        // Backoff elapses -> poll clears latch and switches back in cleanly.
+        t.poll(5);
+        assert!(!t.ov.latched);
+        assert_eq!(t.ov.state, State::Starting);
+    }
+
+    #[test]
+    fn stop_then_poll_before_start_does_not_toggle() {
+        let mut t = T::new(true);
+        t.active();
+        let toggles = t.toggles();
+        t.send(&encode(STOP, &Stop::new()));
+        t.calls();
+        t.poll(1);
+        assert_eq!(t.toggles(), toggles);
+        t.start();
+        t.send(&cfg(&params()));
+        t.send(&data(3, &idr()));
+        assert_eq!(t.toggles(), toggles);
+        assert!(matches!(t.calls()[..], [Call::Start(..), Call::Input(..)]));
     }
 }

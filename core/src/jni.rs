@@ -173,6 +173,14 @@ impl Codec for Jni {
                 .map(drop)
         });
     }
+
+    fn cursor(&mut self, visible: bool, x: f32, y: f32, pressed: bool) {
+        self.call(jni_str!("cursor"), |env, class| {
+            let args = [visible.into(), x.into(), y.into(), pressed.into()];
+            env.call_static_method(class, jni_str!("cursor"), jni_sig!("(ZFFZ)V"), &args)
+                .map(drop)
+        });
+    }
 }
 
 /// Navigation messages for `Overlay.nav`, called on the session thread.
