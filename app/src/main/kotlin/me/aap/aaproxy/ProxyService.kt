@@ -117,6 +117,9 @@ class ProxyService : Service() {
 	private val open = ArrayList<Closeable>()
 	private val nm by lazy { getSystemService(NotificationManager::class.java) }
 	private val handler = Handler(Looper.getMainLooper())
+
+	@Volatile
+	private var micFgsGranted = false
 	private val stopSoon =
 		Runnable {
 			if (!active) {
@@ -131,6 +134,7 @@ class ProxyService : Service() {
 		super.onCreate()
 		Diag.update(this)
 		Overlay.app = application
+		PhoneMic.app = application
 		registerReceiver(
 			Overlay.receiver,
 			IntentFilter(Overlay.ACTION),
@@ -142,7 +146,24 @@ class ProxyService : Service() {
 
 	override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
 		nm.createNotificationChannel(NotificationChannel("proxy", "Proxy", NotificationManager.IMPORTANCE_LOW))
-		startForeground(1, notification(_status.value), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+		val baseType = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+		val wantMicFgs =
+			Prefs(this).phoneMic &&
+				checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+		val fgsType = if (wantMicFgs) baseType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else baseType
+		try {
+			startForeground(1, notification(_status.value), fgsType)
+			micFgsGranted = wantMicFgs
+		} catch (e: SecurityException) {
+			if (fgsType == baseType) throw e
+			micFgsGranted = false
+			Log.w(
+				TAG,
+				"Microphone FGS type refused (background start on Android 14+); keeping head-unit mic for this session",
+				e
+			)
+			startForeground(1, notification(_status.value), baseType)
+		}
 		if (intent?.action == ACTION_ABSENT) {
 			linkUp = 0L
 			// A test session does not use the car: its Bluetooth coming and going must not stop it
@@ -173,6 +194,7 @@ class ProxyService : Service() {
 	override fun onDestroy() {
 		handler.removeCallbacks(stopSoon)
 		unregisterReceiver(Overlay.receiver)
+		PhoneMic.stop()
 		Overlay.hide()
 		Overlay.broadcast(this, Intent(Overlay.ACTION_STOPPED))
 		synchronized(open) { stop.countDown() }
@@ -327,12 +349,16 @@ class ProxyService : Service() {
 								ParcelFileDescriptor.adoptFd(phoneFd).close()
 								throw e
 							}
-						val flags = prefs.flags or if (nav != null) Native.FLAG_NAV_HUD else 0
+						val flags =
+							prefs.flags or
+								(if (nav != null) Native.FLAG_NAV_HUD else 0) or
+								(if (prefs.phoneMic && micFgsGranted) Native.FLAG_PHONE_MIC else 0)
 						Overlay.nav = nav
 						Native.run(phoneFd, carFd, certs.path, prefs.dpi, flags, if (diag) 1 else 0)
 					} finally {
 						Overlay.nav = null
 						nav?.close()
+						PhoneMic.stop()
 						// A grace elapsing between here and run()'s exit would replace the error status with "Stopped"
 						handler.removeCallbacks(stopSoon)
 						active = false

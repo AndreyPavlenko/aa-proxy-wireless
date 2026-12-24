@@ -42,6 +42,9 @@
 	<string name="keep_screen_desc">When the car takes the screen (reverse camera, its own menus), Android Auto is not told: it keeps its displays on, so a full-screen app such as Fermata plays on as it does behind another Android Auto app, instead of pausing or restarting. When the car gives the screen back, the picture returns after a short flash of the Android Auto home screen.</string>
 	<string name="leave_to_map">Return to the map when the car turns off</string>
 	<string name="leave_to_map_desc">When the car disappears or ends the session, the proxy presses the car\'s Navigation key before ending the session. If a session ends while a full-screen app (such as Fermata) is on the car screen, Android Auto fails the next connection, which then succeeds only on the second attempt. For this the proxy tells Android Auto that the car has a Navigation key.</string>
+	<string name="phone_mic">Phone microphone for voice commands</string>
+	<string name="phone_mic_desc">Uses the phone\'s microphone for Android Auto voice commands and Google Assistant instead of the car head unit\'s mic. Fixes dongles (such as Ottocast) that send silent microphone audio.</string>
+	<string name="phone_mic_perm">Grant microphone permission</string>
 	<string name="changes_hint">Changes take effect the next time the proxy connects to the car.</string>
 
 	<string name="nav_log">Read turn-by-turn data (log only)</string>
