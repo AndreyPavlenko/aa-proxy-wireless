@@ -475,4 +475,133 @@ mod tests {
         assert_eq!(patch(&bad), None);
         assert_eq!(patch(&HIGH[..12]), None);
     }
+
+    /// An unescaped SPS of `profile`, continued by `f` after its fixed bytes and id.
+    fn sps(profile: u8, f: impl FnOnce(&mut W)) -> Vec<u8> {
+        let mut w = W::default();
+        [0x67, profile, 0, 40]
+            .into_iter()
+            .for_each(|b| w.put(b.into(), 8));
+        w.ue(0);
+        f(&mut w);
+        w.d
+    }
+
+    /// Runs everything on `nal`, bare and after start codes.
+    fn survives(nal: &[u8]) {
+        parse(nal);
+        patch(nal);
+        sps_size(nal);
+        for buf in [
+            nal.to_vec(),
+            [&SC, nal].concat(),
+            [&SC[1..], nal, &SC].concat(),
+        ] {
+            has_idr(&buf);
+            let mut out = Vec::new();
+            zero_latency(&buf, &mut out, 0x28);
+            if params(&buf).is_empty() {
+                assert_eq!(out, buf);
+            }
+            assert!(nals(&buf).map(nal_type).eq(nals(&out).map(nal_type)));
+        }
+    }
+
+    #[test]
+    fn garbage_does_not_panic() {
+        let short: [&[u8]; 8] = [
+            &[],
+            &[0],
+            &[0, 0],
+            &[0, 0, 1],
+            &[0, 0, 0, 1],
+            &[0, 0, 1, 0, 0, 1],
+            &[0, 0, 1, 0x67],
+            &[0, 0, 1, 0x65],
+        ];
+        short.into_iter().for_each(survives);
+        (0..=u8::MAX).for_each(|b| {
+            survives(&[b]);
+            survives(&[b, 0xff]);
+        });
+        for fill in [0u8, 0xff] {
+            (0..80).for_each(|n| {
+                survives(&vec![fill; n]);
+                survives(&[&[0x67, 100][..], &vec![fill; n]].concat());
+            });
+        }
+        for sps in [NOVUI, NOBR, HIGH] {
+            (0..sps.len()).for_each(|n| survives(&sps[..n]));
+            (0..sps.len() * 8).for_each(|bit| {
+                let mut bad = sps.to_vec();
+                bad[bit / 8] ^= 0x80 >> (bit % 8);
+                survives(&bad);
+            });
+        }
+    }
+
+    #[test]
+    fn huge_golomb_codes() {
+        // The largest code read, and one too long.
+        for huge in [u32::MAX - 1, u32::MAX] {
+            // Picture width.
+            let wide = sps(66, |w| {
+                [0, 2, 1].into_iter().for_each(|v| w.ue(v));
+                w.put(0, 1);
+                w.ue(huge);
+                w.put(u64::MAX, 32);
+            });
+            // Cropping of a 16x16 picture.
+            let cropped = sps(66, |w| {
+                [0, 2, 1].into_iter().for_each(|v| w.ue(v));
+                w.put(0, 1);
+                w.ue(0);
+                w.ue(0);
+                w.put(0b111, 3);
+                (0..4).for_each(|_| w.ue(huge));
+                w.put(0, 8);
+            });
+            // num_ref_frames_in_pic_order_cnt_cycle: the loop ends with the data.
+            let cycle = sps(66, |w| {
+                w.ue(0);
+                w.ue(1);
+                w.put(0b111, 3);
+                w.ue(huge);
+                w.put(u64::MAX, 64);
+            });
+            for nal in [wide, cropped, cycle] {
+                assert!(parse(&nal).is_none());
+                survives(&nal);
+            }
+        }
+    }
+
+    /// Finding: a huge delta_scale overflows `last + se`, a panic with overflow checks; release builds wrap.
+    #[test]
+    fn huge_scaling_delta_overflows() {
+        let nal = sps(100, |w| {
+            [1, 0, 0].into_iter().for_each(|v| w.ue(v));
+            w.put(0b011, 3);
+            w.ue(u32::MAX - 2);
+        });
+        let r = std::panic::catch_unwind(|| parse(&nal).is_none());
+        assert_eq!(r.ok(), (!cfg!(debug_assertions)).then_some(true));
+    }
+
+    #[test]
+    fn access_unit_with_params_and_sei() {
+        const PPS: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
+        const SEI: &[u8] = &[0x06, 5, 1, 2, 0x80];
+        const IDR: &[u8] = &[0x65, 0x88, 0x84, 1];
+        let sc3 = &SC[1..];
+        let buf = [&SC, HIGH, &SC, PPS, sc3, SEI, sc3, IDR].concat();
+        assert_eq!(nals(&buf).collect::<Vec<_>>(), [HIGH, PPS, SEI, IDR]);
+        assert!(has_idr(&buf));
+        assert_eq!(params(&buf), [&SC, HIGH, &SC, PPS].concat());
+        let mut out = vec![];
+        zero_latency(&buf, &mut out, u8::MAX);
+        let v: Vec<_> = nals(&out).collect();
+        assert_eq!(v[1..], [PPS, SEI, IDR]);
+        assert_eq!(sps_size(v[0]), Some((1920, 1080)));
+    }
 }

@@ -115,30 +115,16 @@ class CarWifi(private val ctx: Context) : Closeable {
 	/** The live network if joined with [info]; call on the connect() thread. */
 	fun joined(info: CarWifiInfo): Network? = network?.takeIf { this.info == info }
 
-	fun connectTcp(network: Network, ip: String, port: Int, timeoutMs: Long = 30_000): Socket {
-		val deadline = SystemClock.elapsedRealtime() + timeoutMs
-		while (true) {
-			val s =
-				try {
-					network.socketFactory.createSocket()
-				} catch (e: SocketException) {
-					// Non-bypassable VPN forbids binding to other networks
-					if ((e.cause as? ErrnoException)?.errno != OsConstants.EPERM) throw e
-					throw IOException("VPN blocks car Wi-Fi: exclude this app in VPN settings", e)
-				}
+	fun connectTcp(network: Network, ip: String, port: Int, timeoutMs: Long = 30_000): Socket =
+		connectTcpLoop(ip, port, timeoutMs, closed, SystemClock::elapsedRealtime, {
 			try {
-				s.tcpNoDelay = true
-				// DSCP AF41 -> WMM AC_VI (Video) so car traffic beats best-effort while keeping A-MPDU
-				s.trafficClass = TOS_AF41
-				s.connect(InetSocketAddress(ip, port), minOf(5000, timeoutMs).toInt())
-				return s
-			} catch (e: IOException) {
-				s.close()
-				if (SystemClock.elapsedRealtime() + 500 >= deadline || closed.await(500, TimeUnit.MILLISECONDS)) throw e
-				Diag.log { "HU TCP connect failed, retrying: $e" }
+				network.socketFactory.createSocket()
+			} catch (e: SocketException) {
+				// Non-bypassable VPN forbids binding to other networks
+				if ((e.cause as? ErrnoException)?.errno != OsConstants.EPERM) throw e
+				throw IOException("VPN blocks car Wi-Fi: exclude this app in VPN settings", e)
 			}
-		}
-	}
+		})
 
 	override fun close() {
 		synchronized(lock) {
@@ -153,8 +139,35 @@ class CarWifi(private val ctx: Context) : Closeable {
 		ready.countDown()
 	}
 
-	private companion object {
-		const val TOS_AF41 = 0x88
-		val WPA_MODES = intArrayOf(0, 4, 8, 12)
+	internal companion object {
+		private const val TOS_AF41 = 0x88
+		private val WPA_MODES = intArrayOf(0, 4, 8, 12)
+
+		/** Connects to [ip]:[port], retrying until [timeoutMs] elapses or [closed] is released. */
+		internal fun connectTcpLoop(
+			ip: String,
+			port: Int,
+			timeoutMs: Long,
+			closed: CountDownLatch,
+			nowMs: () -> Long,
+			createSocket: () -> Socket,
+			retryDelayMs: Long = 500L
+		): Socket {
+			val deadline = nowMs() + timeoutMs
+			while (true) {
+				val s = createSocket()
+				try {
+					s.tcpNoDelay = true
+					// DSCP AF41 -> WMM AC_VI (Video) so car traffic beats best-effort while keeping A-MPDU
+					s.trafficClass = TOS_AF41
+					s.connect(InetSocketAddress(ip, port), minOf(5000, timeoutMs).toInt())
+					return s
+				} catch (e: IOException) {
+					s.close()
+					if (nowMs() + retryDelayMs >= deadline || closed.await(retryDelayMs, TimeUnit.MILLISECONDS)) throw e
+					Diag.log { "HU TCP connect failed, retrying: $e" }
+				}
+			}
+		}
 	}
 }

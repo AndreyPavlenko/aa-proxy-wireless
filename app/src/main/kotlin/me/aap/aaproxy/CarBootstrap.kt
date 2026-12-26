@@ -246,13 +246,13 @@ class CarBootstrap(private val device: BluetoothDevice, private val ready: () ->
 		return if (ip != null && port != null) ip to port else null
 	}
 
-	private companion object {
+	internal companion object {
 		val AAW_UUID: UUID = UUID.fromString("4de17a00-52cb-11e6-bdf4-0800200c9a66")
 
 		// Covers the HU's cold-start link flapping and boot
 		const val CONNECT_WINDOW_MS = 120_000L
 		const val RETRY_POLL_MS = 1_500L
-		val EOF = Frame(-1, ByteArray(0))
+		private val EOF = Frame(-1, ByteArray(0))
 		const val START_REQ = 1
 		const val WIFI_INFO_REQ = 2
 		const val WIFI_INFO_RSP = 3

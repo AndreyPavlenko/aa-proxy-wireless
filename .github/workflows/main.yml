@@ -2,6 +2,8 @@ name: Build and test
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
     tags: ["v*"]
@@ -21,7 +23,38 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          echo "version=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            core/target
+          key: cargo-test-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('core/Cargo.lock') }}
+          restore-keys: cargo-test-${{ runner.os }}-${{ steps.rust.outputs.version }}-
+
+      - name: Test core
+        working-directory: core
+        run: cargo test --locked
+
+      - name: Test DHU relay and harness
+        run: python3 -m unittest -v tools/test_dhu_relay.py
+
   apk:
+    if: github.event_name != 'pull_request'
+    needs: test
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     outputs:
@@ -75,14 +108,9 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            core/target
             app/build/cargo
           key: cargo-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('core/Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-${{ steps.rust.outputs.version }}-
-
-      - name: Test core
-        working-directory: core
-        run: cargo test --locked
 
       - name: Install Android SDK packages
         env:

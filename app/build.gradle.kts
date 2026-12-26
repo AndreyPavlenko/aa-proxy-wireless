@@ -18,6 +18,14 @@ val localProps =
 			?.use { load(it) }
 	}
 
+val targetAbi = (findProperty("aaproxy.abi") as String?) ?: "arm64-v8a"
+val coreTarget =
+	when (targetAbi) {
+		"arm64-v8a" -> "aarch64-linux-android"
+		"x86_64" -> "x86_64-linux-android"
+		else -> throw GradleException("Unsupported aaproxy.abi: $targetAbi")
+	}
+
 android {
 	namespace = "me.aap.aaproxy"
 	compileSdk {
@@ -44,7 +52,8 @@ android {
 				.toInt()
 		versionCode = 3
 		versionName = "1.0.2"
-		ndk { abiFilters += "arm64-v8a" }
+		testInstrumentationRunner = "me.aap.aaproxy.DhuDriver"
+		ndk { abiFilters += targetAbi }
 	}
 
 	if (localProps["storeFile"] != null) {
@@ -143,8 +152,7 @@ protobuf {
 	}
 }
 
-// Rust core (P/core) -> libaaproxy.so for arm64-v8a.
-val coreTarget = "aarch64-linux-android"
+// Rust core (P/core) -> libaaproxy.so for targetAbi (default arm64-v8a).
 val coreLibs =
 	layout.buildDirectory
 		.dir("generated/core/jniLibs")
@@ -183,9 +191,10 @@ val coreBuild =
 		environment("AR_$cc", bin.resolve("llvm-ar" + if (windows) ".exe" else "").path)
 		commandLine("cargo", "build", "--release", "--locked", "--target", coreTarget)
 		doLast {
+			coreLibs.deleteRecursively()
 			out
 				.resolve("$coreTarget/release/libaaproxy.so")
-				.copyTo(coreLibs.resolve("arm64-v8a/libaaproxy.so"), overwrite = true)
+				.copyTo(coreLibs.resolve("$targetAbi/libaaproxy.so"), overwrite = true)
 		}
 	}
 

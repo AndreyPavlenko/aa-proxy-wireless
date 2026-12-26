@@ -282,3 +282,277 @@ impl Resume {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protos::Service;
+    use crate::{frame, tls};
+    use std::path::Path;
+
+    const ONE: u8 = ENCRYPTED | FIRST | LAST;
+    const CTL: u8 = ONE | CONTROL;
+    const OPENED_OK: &[u8] = b"\x00\x08\x08\x00";
+    const MIC_ON: &[u8] = b"\x80\x05\x08\x01";
+    const MIC_OFF: &[u8] = b"\x80\x05\x08\x00";
+
+    /// Channel, flags and plaintext of a frame.
+    type Frame = (u8, u8, Vec<u8>);
+
+    fn header(ch: u8, flags: u8, total: usize, len: usize) -> Header {
+        Header {
+            ch,
+            flags,
+            total: total as u32,
+            hlen: 0,
+            len,
+        }
+    }
+
+    /// A session past the car's ServiceDiscoveryResponse, with both ends of the car's TLS.
+    struct T {
+        rs: Resume,
+        ov: Overlay,
+        proxy: Connection,
+        car: Connection,
+        sdr: Vec<u8>,
+    }
+
+    impl T {
+        /// Media sinks on channels 5 and 6, media sources on 9 and 10, neither on 3.
+        fn new() -> Self {
+            let certs = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+            let mut proxy = tls::server(&certs).unwrap();
+            let mut car = tls::client(&certs).unwrap();
+            let step = |from: &mut Connection, to: &mut Connection| {
+                let mut records = Vec::new();
+                tls::flush(from, &mut records).unwrap();
+                tls::read(to, &records, &mut Vec::new()).unwrap();
+            };
+            while proxy.is_handshaking() || car.is_handshaking() {
+                step(&mut car, &mut proxy);
+                step(&mut proxy, &mut car);
+            }
+            let mut sdr = ServiceDiscoveryResponse::new();
+            for ch in [3, 5, 6, 9, 10] {
+                let mut s = Service::new();
+                s.set_id(ch);
+                match ch {
+                    5 | 6 => {
+                        s.media_sink_service.mut_or_insert_default();
+                    }
+                    9 | 10 => {
+                        s.media_source_service.mut_or_insert_default();
+                    }
+                    _ => {}
+                }
+                sdr.services.push(s);
+            }
+            let sdr = encode(SDR, &sdr).unwrap();
+            let mut rs = Resume::default();
+            rs.control(ONE, &sdr);
+            Self {
+                rs,
+                ov: Overlay::new(None),
+                proxy,
+                car,
+                sdr,
+            }
+        }
+
+        /// The frames in `out`, as the car gets them.
+        fn frames(&mut self, mut out: &[u8]) -> Vec<Frame> {
+            let mut frames = Vec::new();
+            while let Some(h) = frame::parse(out) {
+                let end = h.hlen + h.len;
+                let mut plain = Vec::new();
+                open(&mut self.car, h.flags, &out[h.hlen..end], &mut plain).unwrap();
+                frames.push((h.ch, h.flags, plain));
+                out = &out[end..];
+            }
+            assert!(out.is_empty());
+            frames
+        }
+
+        fn lose_phone(&mut self) -> Vec<Frame> {
+            let mut out = Vec::new();
+            self.rs.phone_lost(&mut self.proxy, &mut out).unwrap();
+            self.frames(&out)
+        }
+
+        /// One car frame: whether it is kept from the phone, and what the car gets back.
+        fn car_sends(&mut self, ch: u8, flags: u8, msg: &[u8]) -> (bool, Vec<Frame>) {
+            let mut sent = Vec::new();
+            put(&mut self.car, &mut sent, ch, flags, 0, msg).unwrap();
+            let h = frame::parse(&sent).unwrap();
+            let mut out = Vec::new();
+            let held = self
+                .rs
+                .car(
+                    h,
+                    &sent[h.hlen..],
+                    &mut self.proxy,
+                    &mut out,
+                    &mut Vec::new(),
+                )
+                .unwrap();
+            if !held {
+                // The relay's part: TLS records must be read in order
+                open(&mut self.proxy, h.flags, &sent[h.hlen..], &mut Vec::new()).unwrap();
+            }
+            (held, self.frames(&out))
+        }
+
+        /// The answer to a phone message in the car's name, or whether it is relayed.
+        fn phone_sends(
+            &mut self,
+            ch: u8,
+            flags: u8,
+            msg: &[u8],
+        ) -> std::result::Result<Frame, bool> {
+            let h = header(ch, flags, 0, msg.len());
+            match self.rs.phone(h, msg, &mut self.ov).unwrap() {
+                Phone::Relay => Err(true),
+                Phone::Drop => Err(false),
+                Phone::Answer(flags, msg) => Ok((ch, flags, msg)),
+            }
+        }
+    }
+
+    #[test]
+    fn possible_once_per_interval() {
+        assert!(!Resume::default().possible());
+        let mut t = T::new();
+        assert!(t.rs.possible() && !t.rs.restarted());
+        t.lose_phone();
+        assert!(!t.rs.possible() && t.rs.restarted());
+        t.rs.restart.as_mut().unwrap().at -= MIN_INTERVAL + Duration::from_secs(1);
+        assert!(t.rs.possible());
+    }
+
+    #[test]
+    fn lost_phones_media_is_ended() {
+        let mut t = T::new();
+        for (ch, msg) in [
+            (3, &START.to_be_bytes()[..]),
+            (5, &START.to_be_bytes()[..]),
+            (9, MIC_ON),
+            (10, MIC_ON),
+            (10, MIC_OFF),
+        ] {
+            assert_eq!(t.phone_sends(ch, ONE, msg), Err(true));
+        }
+        t.rs.relayed(header(5, ENCRYPTED | FIRST, 40_000, 0), 1000);
+        t.rs.relayed(header(5, ENCRYPTED, 0, 0), 1000);
+        // Complete messages leave nothing to finish
+        t.rs.relayed(header(6, ENCRYPTED | FIRST, 20, 0), 10);
+        t.rs.relayed(header(6, ENCRYPTED | LAST, 0, 0), 10);
+        t.rs.relayed(header(9, ONE, 0, 0), 10);
+        assert_eq!(
+            t.lose_phone(),
+            [
+                (5, ENCRYPTED, vec![0; 16_000]),
+                (5, ENCRYPTED, vec![0; 16_000]),
+                (5, ENCRYPTED | LAST, vec![0; 6_000]),
+                (5, ONE, STOP.to_be_bytes().to_vec()),
+                (9, ONE, MIC_OFF.to_vec()),
+            ]
+        );
+        assert!(t.lose_phone().is_empty());
+    }
+
+    #[test]
+    fn partial_message_without_a_total_is_ended() {
+        let mut t = T::new();
+        t.rs.relayed(header(5, ENCRYPTED | FIRST, 0, 0), 10);
+        assert_eq!(t.lose_phone(), [(5, ENCRYPTED | LAST, vec![])]);
+    }
+
+    #[test]
+    fn too_much_missing_fails() {
+        let mut t = T::new();
+        t.rs.relayed(header(5, ENCRYPTED | FIRST, MAX_AU + 11, 0), 10);
+        let err = t.rs.phone_lost(&mut t.proxy, &mut Vec::new()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("channel 5: {} bytes of a message missing", MAX_AU + 1)
+        );
+        assert!(!t.rs.restarted());
+    }
+
+    #[test]
+    fn car_is_answered_until_the_phone_is_back() {
+        let mut ping = PingRequest::new();
+        ping.set_timestamp(42);
+        ping.data = Some(b"data".to_vec());
+        let ping = encode(PING, &ping).unwrap();
+        let mut pong = PingResponse::new();
+        pong.set_timestamp(42);
+        pong.data = Some(b"data".to_vec());
+        let pong = encode(PONG, &pong).unwrap();
+        let bye = [&BYE.to_be_bytes()[..], &[8, 1]].concat();
+
+        let mut t = T::new();
+        assert_eq!(t.car_sends(0, ONE, &ping), (false, vec![]));
+        t.lose_phone();
+        assert_eq!(t.car_sends(0, ONE, &ping), (true, vec![(0, ONE, pong)]));
+        assert_eq!(t.car_sends(5, ONE, b"\x80\x04"), (true, vec![]));
+        assert_eq!(t.rs.bye, None);
+        assert_eq!(t.car_sends(0, ONE, &bye), (true, vec![]));
+        assert_eq!(t.rs.bye, Some(bye));
+
+        // Of an open channel the phone gets whole messages only
+        assert_eq!(
+            t.phone_sends(5, CTL, &OPEN.to_be_bytes()),
+            Err(true),
+            "the car has not agreed to open it"
+        );
+        assert!(t.car_sends(5, ENCRYPTED | LAST, b"stale").0);
+        assert!(!t.car_sends(5, ENCRYPTED | FIRST, b"\x80\x04").0);
+        assert!(!t.car_sends(5, ENCRYPTED | LAST, b"fresh").0);
+        assert!(t.phone_sends(0, ONE, &SDR_REQUEST.to_be_bytes()).is_ok());
+        assert_eq!(t.car_sends(0, ONE, &ping), (false, vec![]));
+    }
+
+    #[test]
+    fn restarted_phone_gets_the_cars_answers() {
+        let open = OPEN.to_be_bytes();
+        let mut t = T::new();
+        assert_eq!(t.phone_sends(5, CTL, &open), Err(true));
+        t.rs.opened(5, CTL, OPENED_OK);
+        t.lose_phone();
+        // Nothing before its ServiceDiscoveryRequest is for the car, nor is the request, here in two frames
+        assert_eq!(t.phone_sends(0, ONE, &PING.to_be_bytes()), Err(false));
+        let request = SDR_REQUEST.to_be_bytes();
+        assert_eq!(t.phone_sends(0, ENCRYPTED | FIRST, &request), Err(false));
+        let sdr = t.sdr.clone();
+        assert_eq!(
+            t.phone_sends(0, ENCRYPTED | LAST, b"rest"),
+            Ok((0, ENCRYPTED, sdr))
+        );
+        assert_eq!(t.phone_sends(0, ONE, &PING.to_be_bytes()), Err(true));
+
+        let opened = Ok((5, ENCRYPTED | CONTROL, OPENED_OK.to_vec()));
+        assert_eq!(t.phone_sends(5, CTL, &open), opened);
+        assert_eq!(t.phone_sends(6, CTL, &open), Err(true));
+        // Without the control flag the id is the service's own
+        assert_eq!(t.phone_sends(5, ONE, &CLOSE.to_be_bytes()), Err(true));
+        assert_eq!(t.phone_sends(5, CTL, &open), opened);
+        assert_eq!(t.phone_sends(5, CTL, &CLOSE.to_be_bytes()), Err(true));
+        assert_eq!(t.phone_sends(5, CTL, &open), Err(true));
+    }
+
+    #[test]
+    fn channel_closed_by_the_car_stays_open() {
+        let mut t = T::new();
+        t.rs.opened(5, CTL, OPENED_OK);
+        t.rs.opened(5, CTL, &CLOSE.to_be_bytes());
+        t.lose_phone();
+        assert!(t.car_sends(5, CTL, &CLOSE.to_be_bytes()).0);
+        // Finding: the car's CLOSE, before or during the restart, is ignored: the phone is told a closed channel is open.
+        assert_eq!(
+            t.phone_sends(5, CTL, &OPEN.to_be_bytes()),
+            Ok((5, ENCRYPTED | CONTROL, OPENED_OK.to_vec()))
+        );
+    }
+}

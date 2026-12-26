@@ -2042,6 +2042,74 @@ mod tests {
     }
 
     #[test]
+    fn oversized_phone_message_fails() {
+        let mut t = T::new(false);
+        let h = |flags| Header {
+            ch: CH,
+            flags,
+            total: u32::MAX,
+            hlen: 0,
+            len: 0,
+        };
+        assert!(!t.ov.phone(h(FIRST), &cfg(&[])).unwrap());
+        let err = t.ov.phone(h(0), &vec![0; MAX_AU]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("channel {CH}: message exceeds {MAX_AU} bytes")
+        );
+    }
+
+    /// The transcoder's thread queues outputs while the session polls, and goes on while the session ends.
+    #[test]
+    fn outputs_from_another_thread() {
+        const N: u32 = 500;
+        let mut t = T::new(true);
+        let (gen, i0) = t.active();
+        (0..N).for_each(|i| t.send(&data(u64::from(i) + 2, &p(2))));
+        let pts = t.inputs();
+        let au = |i: u32| annexb(&[&[&[0x41][..], &i.to_be_bytes()].concat()]);
+        let out = |au: &[u8], pts, flags| output(gen, [&[0; HDR], au].concat(), pts, flags);
+        let car = t.car.len();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                out(&params(), 0, PARAMS);
+                out(&idr(), i0, KEY);
+                for (i, &pts) in (0..).zip(&pts) {
+                    out(&au(i), pts, 0);
+                    std::thread::yield_now();
+                }
+            });
+            while t.car.len() < car + 2 + N as usize {
+                rt.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(5), t.ov.woken()).await
+                })
+                .expect("outputs lost");
+                t.poll(0);
+            }
+        });
+        assert!((0..N)
+            .map(|i| data(u64::from(i) + 2, &au(i)))
+            .eq(t.car[car + 2..].iter().cloned()));
+        t.settle(0);
+
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                start.wait();
+                (0..N).for_each(|_| out(&p(9), 0, 0));
+            });
+            start.wait();
+            t.ov = Overlay::new(None);
+        });
+        assert_eq!(t.calls(), [Call::Stop]);
+        assert!(lock(&INBOX).upgrade().is_none());
+    }
+
+    #[test]
     fn stale_gen_is_dropped() {
         let mut t = T::new(true);
         let (gen, i0) = t.active();

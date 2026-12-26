@@ -45,9 +45,9 @@ const BYE_WAIT: Duration = Duration::from_secs(1);
 /// How long Android Auto has to switch to the map after the proxy presses Navigation for a vanished car.
 const MAP_WAIT: Duration = Duration::from_secs(1);
 /// A dead Android Auto's server is down for about a second; one still closing its session would waste a connection.
-const RESTART_PAUSE: Duration = Duration::from_secs(1);
+const RESTART_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 1000 });
 /// How long the car is kept waiting for Android Auto's server to come back, and then for the phone's handshake.
-const RESTART_WAIT: Duration = Duration::from_secs(8);
+const RESTART_WAIT: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 8000 });
 const RESTART_HANDSHAKE: Duration = Duration::from_secs(5);
 /// Between attempts to connect to the restarted server.
 const RESTART_POLL: Duration = Duration::from_millis(250);
@@ -1248,7 +1248,10 @@ mod tests {
     };
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream as StdStream};
+    use std::ops::Range;
+    use std::os::fd::AsRawFd;
     use std::path::PathBuf;
+    use std::sync::mpsc;
     use std::thread;
 
     const VERSION_REQ: &[u8] = &[0, 1, 0, 1, 0, 7];
@@ -1832,7 +1835,6 @@ mod tests {
         const START: &[u8] = b"\x80\x01\x08\x01\x10\x00";
         const STOP: &[u8] = b"\x80\x02";
         const OPENED: &[u8] = b"\x00\x08\x08\x00";
-        const PING: &[u8] = b"\x00\x0b\x08\x2a";
         const MIC_ON: &[u8] = b"\x80\x05\x08\x01";
         const MIC_OFF: &[u8] = b"\x80\x05\x08\x00";
         // Not a CHANNEL_OPEN_REQUEST without the control flag
@@ -1910,7 +1912,7 @@ mod tests {
             c.send(5, ONE, 0, b"\x80\x04stale");
             c.send(0, ONE, 0, PING);
             let (h, m) = c.recv();
-            assert_eq!((h.ch, &m[..]), (0, &b"\x00\x0c\x08\x2a"[..]));
+            assert_eq!((h.ch, &m[..]), (0, PONG));
             // Of the new phone the car sees only what is new to it, the channel it refused included
             let (h, m) = c.recv();
             assert_eq!((h.ch, &m[..]), (7, &open(7)[..]));
@@ -1925,6 +1927,288 @@ mod tests {
 
     /// An empty ServiceDiscoveryResponse: enough for the car's session to be resumable.
     const SDR: &[u8] = &[0, 6];
+    const PING: &[u8] = b"\x00\x0b\x08\x2a";
+    const PONG: &[u8] = b"\x00\x0c\x08\x2a";
+
+    /// The phone dies in the middle of a message.
+    fn die(mut p: Peer) {
+        p.send(5, ENCRYPTED | FIRST, 2, &[1]);
+    }
+
+    /// The car sees the message of [`die`] completed by the proxy: the wait for the phone's restart has begun.
+    fn await_death(c: &mut Peer) {
+        assert_eq!(c.recv().1, [1]);
+        assert_eq!(c.recv().1, [0]);
+    }
+
+    /// Closes the connection with a RST instead of a FIN.
+    fn reset(p: Peer) {
+        let l = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: the descriptor is open, `l` is valid for the length given.
+        let r = unsafe {
+            libc::setsockopt(
+                p.sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                std::ptr::from_ref(&l).cast(),
+                std::mem::size_of_val(&l) as libc::socklen_t,
+            )
+        };
+        assert_eq!(r, 0);
+    }
+
+    /// The phone's part once the car is gone.
+    fn answer_bye(p: &mut Peer) {
+        assert_eq!(id(&p.recv().1), BYE_REQUEST);
+        p.send(0, ONE, 0, &BYE_RESPONSE.to_be_bytes());
+        expect_eof(p);
+    }
+
+    fn expect_silence(p: &mut Peer) {
+        assert!(p.inb.is_empty());
+        let timeout = Some(Duration::from_millis(100));
+        p.sock.set_read_timeout(timeout).unwrap();
+        let err = p.sock.read(&mut [0u8; 1]).unwrap_err();
+        assert_eq!(err.kind(), WouldBlock);
+        p.sock.set_read_timeout(None).unwrap();
+    }
+
+    /// A [`pair`] whose bytes are passed on one at a time, both ways.
+    fn trickle() -> (StdStream, StdStream) {
+        let (peer, near) = pair();
+        let (far, proxied) = pair();
+        for (mut from, mut to) in [
+            (near.try_clone().unwrap(), far.try_clone().unwrap()),
+            (far, near),
+        ] {
+            to.set_nodelay(true).unwrap();
+            thread::spawn(move || {
+                let mut buf = [0; 4096];
+                while let Ok(n @ 1..) = from.read(&mut buf) {
+                    if buf[..n].chunks(1).any(|b| to.write_all(b).is_err()) {
+                        break;
+                    }
+                }
+                let _ = to.shutdown(std::net::Shutdown::Write);
+            });
+        }
+        (peer, proxied)
+    }
+
+    /// Handshakes and multi-frame messages survive any TCP segmentation.
+    #[test]
+    fn byte_by_byte_session() {
+        const PARTS: [(u8, Range<usize>); 2] = [(FIRST, 0..300), (LAST, 300..600)];
+        fn send(p: &mut Peer, ch: u8) {
+            for (kind, r) in PARTS {
+                p.send(ch, ENCRYPTED | kind, 600, &big()[r]);
+            }
+        }
+        fn recv(p: &mut Peer, ch: u8) {
+            for (kind, r) in PARTS {
+                let (h, m) = p.recv();
+                assert_eq!((h.ch, h.flags), (ch, ENCRYPTED | kind));
+                assert_eq!(m, big()[r]);
+            }
+        }
+        let (car_peer, car) = trickle();
+        let (phone_peer, phone) = trickle();
+        let proxy = thread::spawn(move || {
+            crate::run(phone, car, &certs(), Opts::default(), false, None, None)
+        });
+        let phone = thread::spawn(move || {
+            let mut p = Peer::phone(phone_peer);
+            recv(&mut p, 5);
+            send(&mut p, 3);
+            answer_bye(&mut p);
+        });
+        let mut c = Peer::car(car_peer);
+        send(&mut c, 5);
+        recv(&mut c, 3);
+        drop(c);
+        phone.join().unwrap();
+        proxy.join().unwrap().unwrap();
+    }
+
+    /// A phone connection that ends with a RST is a restart like one that ends with a FIN.
+    #[test]
+    fn phone_reset_keeps_the_car() {
+        let phone = |server: TcpListener| {
+            let mut p = Peer::phone(server.accept().unwrap().0);
+            assert_eq!(p.recv().1, SDR);
+            reset(p);
+            let mut p = Peer::phone(server.accept().unwrap().0);
+            p.send(0, ONE, 0, b"\x00\x05");
+            assert_eq!(p.recv().1, SDR);
+            p.send(3, ONE, 0, b"\x00\x0bpong");
+            answer_bye(&mut p);
+        };
+        let car = |mut c: Peer| {
+            c.send(0, ONE, 0, SDR);
+            assert_eq!(c.recv().1, b"\x00\x0bpong");
+        };
+        restartable(phone, car).unwrap();
+    }
+
+    /// The phone gets its goodbye after a car's RST too.
+    #[test]
+    fn car_reset_ends_the_session() {
+        let phone = |server: TcpListener| {
+            let mut p = Peer::phone(server.accept().unwrap().0);
+            p.send(3, ONE, 0, b"\x00\x0bpong");
+            answer_bye(&mut p);
+        };
+        let car = |mut c: Peer| {
+            assert_eq!(c.recv().1, b"\x00\x0bpong");
+            reset(c);
+        };
+        // Finding: a RST is reported as an error, while a FIN at the same point ends the session with Ok.
+        let err = restartable(phone, car).unwrap_err().to_string();
+        assert!(err.starts_with("car: read: "), "{err}");
+    }
+
+    /// Android Auto never comes back: the car's pings are answered during the wait, then the session ends.
+    #[test]
+    fn restart_gives_up() {
+        let phone = |server: TcpListener| {
+            let mut p = Peer::phone(server.accept().unwrap().0);
+            assert_eq!(p.recv().1, SDR);
+            drop(server);
+            die(p);
+        };
+        let car = |mut c: Peer| {
+            let start = Instant::now();
+            c.send(0, ONE, 0, SDR);
+            await_death(&mut c);
+            c.send(0, ONE, 0, PING);
+            assert_eq!(c.recv().1, PONG);
+            expect_eof(&mut c);
+            assert!(start.elapsed() > RESTART_WAIT);
+        };
+        // Finding: the failed restart is only logged, the session's result is that of the phone's disconnection.
+        restartable(phone, car).unwrap();
+    }
+
+    /// Finding: the car's pings are neither relayed nor answered while the phone's handshake is slow (up to TIMEOUT).
+    #[test]
+    fn slow_phone_handshake_holds_the_cars_ping() {
+        let (go, wait) = mpsc::channel();
+        let phone = move |server: TcpListener| {
+            let mut p = Peer::new(server.accept().unwrap().0, tls::server(&certs()).unwrap());
+            assert_eq!(p.recv().1, VERSION_REQ);
+            p.send(0, FIRST | LAST, 0, VERSION_RESP);
+            wait.recv().unwrap();
+            p.handshake();
+            assert_eq!(p.recv().1, AUTH);
+            assert_eq!(p.recv().1, PING);
+            p.send(0, ONE, 0, PONG);
+            answer_bye(&mut p);
+        };
+        let car = |mut c: Peer| {
+            c.send(0, ONE, 0, PING);
+            expect_silence(&mut c);
+            go.send(()).unwrap();
+            assert_eq!(c.recv().1, PONG);
+        };
+        restartable(phone, car).unwrap();
+    }
+
+    /// Finding: the car's pings are answered while the restarted server is waited for, but not during the handshake with
+    /// it (up to RESTART_HANDSHAKE).
+    #[test]
+    fn restarted_phones_handshake_holds_the_cars_ping() {
+        let (connected, reconnect) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        let phone = move |server: TcpListener| {
+            assert_eq!(Peer::phone(server.accept().unwrap().0).recv().1, SDR);
+            let mut p = Peer::new(server.accept().unwrap().0, tls::server(&certs()).unwrap());
+            assert_eq!(p.recv().1, VERSION_REQ);
+            connected.send(()).unwrap();
+            wait.recv().unwrap();
+            p.send(0, FIRST | LAST, 0, VERSION_RESP);
+            p.handshake();
+            assert_eq!(p.recv().1, AUTH);
+            p.send(0, ONE, 0, b"\x00\x05");
+            assert_eq!(p.recv().1, SDR);
+            p.send(3, ONE, 0, b"\x00\x0bpong");
+            answer_bye(&mut p);
+        };
+        let car = |mut c: Peer| {
+            c.send(0, ONE, 0, SDR);
+            reconnect.recv().unwrap();
+            c.send(0, ONE, 0, PING);
+            expect_silence(&mut c);
+            go.send(()).unwrap();
+            assert_eq!(c.recv().1, PONG);
+            assert_eq!(c.recv().1, b"\x00\x0bpong");
+        };
+        restartable(phone, car).unwrap();
+    }
+
+    /// Finding: the car's first frame is relayed as its VERSION_REQUEST whatever it is; it is the phone that rejects it.
+    #[test]
+    fn first_car_frame_is_not_validated() {
+        const JUNK: &[u8] = b"\x00\x09junk";
+        let (car_peer, car) = pair();
+        let (phone_peer, phone) = pair();
+        let mut c = Peer::new(car_peer, tls::client(&certs()).unwrap());
+        c.send(0, FIRST | LAST, 0, JUNK);
+        let phone_thread = thread::spawn(move || {
+            let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
+            assert_eq!(p.recv().1, JUNK);
+        });
+        let err = crate::run(phone, car, &certs(), Opts::default(), false, None, None).unwrap_err();
+        assert_eq!(err.to_string(), "phone disconnected during handshake");
+        phone_thread.join().unwrap();
+    }
+
+    /// A second FIRST before LAST is the receiver's to judge on a relayed channel, and an error on a reassembled one.
+    #[test]
+    fn duplicate_first_in_a_session() {
+        let phone = |p: &mut Peer| {
+            for _ in 0..2 {
+                let (h, m) = p.recv();
+                assert_eq!((h.ch, h.flags, h.total), (5, ENCRYPTED | FIRST, 20));
+                assert_eq!(m, b"part");
+            }
+            p.send(3, ONE, 0, b"\x00\x0bpong");
+            expect_eof(p);
+        };
+        let car = |c: &mut Peer| {
+            for _ in 0..2 {
+                c.send(5, ENCRYPTED | FIRST, 20, b"part");
+            }
+            assert_eq!(c.recv().1, b"\x00\x0bpong");
+            for _ in 0..2 {
+                c.send(0, ENCRYPTED | FIRST, 20, b"part");
+            }
+        };
+        let err = session(Opts::default(), phone, car).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "car: channel 0: new message before the previous one ended"
+        );
+    }
+
+    /// A phone that dies in a message declared too long to be completed is not waited for.
+    #[test]
+    fn oversized_partial_message_prevents_the_restart() {
+        let phone = |server: TcpListener| {
+            let mut p = Peer::phone(server.accept().unwrap().0);
+            assert_eq!(p.recv().1, SDR);
+            p.send(5, ENCRYPTED | FIRST, u32::MAX, b"part");
+        };
+        let car = |mut c: Peer| {
+            c.send(0, ONE, 0, SDR);
+            let (h, m) = c.recv();
+            assert_eq!((h.total, &m[..]), (u32::MAX, &b"part"[..]));
+            expect_eof(&mut c);
+        };
+        restartable(phone, car).unwrap();
+    }
 
     /// A restarted phone that drops out of the handshake is not reported as a used-up server.
     #[test]
@@ -1966,12 +2250,14 @@ mod tests {
     #[test]
     fn car_leaves_during_phone_restart() {
         let phone = |server: TcpListener| {
-            assert_eq!(Peer::phone(server.accept().unwrap().0).recv().1, SDR);
+            let mut p = Peer::phone(server.accept().unwrap().0);
+            assert_eq!(p.recv().1, SDR);
+            die(p);
         };
         let car = |mut c: Peer| {
             c.send(0, ONE, 0, SDR);
             // The phone's death has been noticed, the wait is not over
-            thread::sleep(RESTART_PAUSE / 2);
+            await_death(&mut c);
             c.send(0, ONE, 0, &bye_request());
             assert_eq!(id(&c.recv().1), BYE_RESPONSE);
             expect_eof(&mut c);
@@ -2181,11 +2467,15 @@ mod tests {
         assert!(reassemble(&[(FIRST, 10, 8)]).unwrap());
         let err = reassemble(&[(FIRST, 10, 8), (0, 0, 8)]).unwrap_err();
         assert_eq!(err.to_string(), "channel 0: message exceeds 10 bytes");
-        let err = reassemble(&[(FIRST, 0, 8), (0, 0, MAX_MSG)]).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!("channel 0: message exceeds {MAX_MSG} bytes")
-        );
+        // An absent or absurd total does not lift the bound
+        for total in [0, u32::MAX] {
+            assert!(reassemble(&[(FIRST, total, 8), (LAST, 0, 8)]).unwrap());
+            let err = reassemble(&[(FIRST, total, 8), (0, 0, MAX_MSG)]).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("channel 0: message exceeds {MAX_MSG} bytes")
+            );
+        }
     }
 
     #[test]

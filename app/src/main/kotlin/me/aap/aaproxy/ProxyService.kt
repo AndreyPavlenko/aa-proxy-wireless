@@ -68,6 +68,27 @@ class ProxyService : Service() {
 		val status: StateFlow<String> = _status
 		val running: StateFlow<Boolean> = _running
 
+		// A used-up server accepts but never answers
+		internal fun isStalePhoneError(err: String?): Boolean = err != null && (
+			err.startsWith("phone: no data") || err.startsWith("phone: no answer") ||
+				err == "phone disconnected during handshake" ||
+				err.endsWith("phone sent no version response")
+			)
+
+		internal fun parseTestTarget(target: String): Pair<String, Int> {
+			val host = target.substringBeforeLast(':', "").ifEmpty { "127.0.0.1" }
+			val port = target.substringAfterLast(':').toIntOrNull() ?: throw IOException("test head unit must be host:port")
+			return host to port
+		}
+
+		internal fun shouldRetryEarlyDrop(
+			restartRequested: Boolean,
+			hasEndpoint: Boolean,
+			ranMs: Long,
+			err: String?
+		): Boolean = !restartRequested && hasEndpoint &&
+			ranMs < EARLY_DROP_MS && (err == null || err.startsWith("phone:"))
+
 		fun aaSettings() = Intent("com.google.android.projection.gearhead.SETTINGS")
 			.setPackage("com.google.android.projection.gearhead")
 
@@ -339,13 +360,7 @@ class ProxyService : Service() {
 						closeAll(boot, wifi)
 					}
 				val ranMs = SystemClock.elapsedRealtime() - started
-				// A used-up server accepts but never answers
-				val stale =
-					err != null && (
-						err.startsWith("phone: no data") || err.startsWith("phone: no answer") ||
-							err == "phone disconnected during handshake" ||
-							err.endsWith("phone sent no version response")
-						)
+				val stale = isStalePhoneError(err)
 				status(err?.let { "Error: $it" + if (stale) " (restart the head unit server)" else "" } ?: "Stopped")
 				// The car ends sessions (reset, ByeBye) but may keep its Bluetooth link, so no presence event would restart it.
 				// On power-off the link drops within 1 s; some dongles (AAWireless) also drop Bluetooth after bootstrap, so
@@ -355,9 +370,8 @@ class ProxyService : Service() {
 				if (stale || target != null || linkUp == 0L || stop.await(2, TimeUnit.SECONDS) || linkUp == 0L) return
 				// After an early phone drop, retry TCP on the existing car Wi-Fi once before tearing down for RFCOMM
 				val ep = endpoint
-				if (boot?.restartRequested != true && ep != null &&
-					ranMs < EARLY_DROP_MS && (err == null || err.startsWith("phone:"))
-				) {
+				// The null check here is for the smart cast
+				if (ep != null && shouldRetryEarlyDrop(boot?.restartRequested == true, true, ranMs, err)) {
 					endpoint = null
 					val w = wifi
 					val net = w?.joined(ep.wifi)
@@ -449,8 +463,7 @@ class ProxyService : Service() {
 
 	/** A test head unit at host:port instead of the car: no Bluetooth, no car Wi-Fi. */
 	private fun connectTest(target: String): Pair<Socket, Socket> {
-		val host = target.substringBeforeLast(':', "").ifEmpty { "127.0.0.1" }
-		val port = target.substringAfterLast(':').toIntOrNull() ?: throw IOException("test head unit must be host:port")
+		val (host, port) = parseTestTarget(target)
 		status("Test: connecting to $host:$port")
 		val car = track(Socket().apply { tcpNoDelay = true })
 		car.connect(InetSocketAddress(host, port), 5_000)
