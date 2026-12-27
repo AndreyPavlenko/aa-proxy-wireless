@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -44,9 +45,18 @@ object Overlay {
 
 	internal class Image(val bitmap: Bitmap, val x: Float, val y: Float, val timeout: Long)
 
+	internal data class Cursor(val visible: Boolean, val x: Float, val y: Float, val pressed: Boolean)
+
 	@Volatile
 	internal var image: Image? = null
 		private set
+
+	@Volatile
+	internal var cursor: Cursor? = null
+		private set
+
+	@Volatile
+	private var cursorBmp: Bitmap? = null
 
 	private val main = Handler(Looper.getMainLooper())
 	private val timer = Runnable(::hide)
@@ -214,6 +224,36 @@ object Overlay {
 			Log.e(TAG, "Navigation receiver failed: ${it.javaClass.name}")
 			nav = null
 		}
+	}
+
+	/** Session thread: updates the virtual mouse pointer drawn over the video stream. */
+	@Suppress("unused") // JNI upcall
+	@JvmStatic
+	fun cursor(visible: Boolean, x: Float, y: Float, pressed: Boolean) {
+		val next = if (visible) Cursor(true, x.coerceIn(0f, 1f), y.coerceIn(0f, 1f), pressed) else null
+		if (cursor == next) return
+		cursor = next
+		tc?.redrawCursor()
+	}
+
+	internal fun resetCursor() {
+		if (cursor == null) return
+		cursor = null
+		tc?.redrawCursor()
+	}
+
+	internal fun cursorBitmap(): Bitmap? {
+		cursorBmp?.let { return it }
+		val ctx = app ?: return null
+		val d = ctx.getDrawable(R.drawable.ic_cursor) ?: return null
+		val w = 36
+		val h = 48
+		val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+		val c = Canvas(bmp)
+		d.setBounds(0, 0, w, h)
+		d.draw(c)
+		cursorBmp = bmp
+		return bmp
 	}
 
 	@JvmStatic

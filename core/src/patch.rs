@@ -20,6 +20,8 @@ pub const FLAG_LEAVE_TO_MAP: i32 = 8;
 pub const FLAG_KEEP_SCREEN: i32 = 16;
 /// Declare a navigation status (instrument cluster) channel to the phone on the car's behalf, for turn-by-turn data (`nav`).
 pub const FLAG_NAV_HUD: i32 = 32;
+/// Convert car touchpad input into a GPU-composited mouse pointer + virtual touchscreen events (`mouse`).
+pub const FLAG_TOUCHPAD_MOUSE: i32 = 64;
 
 const DHU_MAKE: &str = "Google";
 const DHU_MODEL: &str = "Desktop Head Unit";
@@ -37,6 +39,8 @@ pub struct Opts {
     pub leave_to_map: bool,
     /// Declare a navigation status channel to the phone ([`FLAG_NAV_HUD`]).
     pub nav_hud: bool,
+    /// Convert touchpad input into a mouse pointer + virtual touchscreen ([`FLAG_TOUCHPAD_MOUSE`]).
+    pub touchpad_mouse: bool,
 }
 
 impl Opts {
@@ -50,6 +54,7 @@ impl Opts {
             keep_screen: flags & FLAG_KEEP_SCREEN != 0,
             leave_to_map: flags & FLAG_LEAVE_TO_MAP != 0,
             nav_hud: flags & FLAG_NAV_HUD != 0,
+            touchpad_mouse: flags & FLAG_TOUCHPAD_MOUSE != 0,
         }
     }
 }
@@ -63,6 +68,8 @@ pub struct Patcher {
     nav_key_added: bool,
     /// The navigation status channel declared to the phone ([`FLAG_NAV_HUD`]).
     hud: Option<u8>,
+    /// Input/touchpad geometry extracted when [`FLAG_TOUCHPAD_MOUSE`] is enabled.
+    mouse: Option<crate::mouse::MouseConfig>,
 }
 
 impl Patcher {
@@ -73,7 +80,13 @@ impl Patcher {
             input: None,
             nav_key_added: false,
             hud: None,
+            mouse: None,
         }
+    }
+
+    /// Touchpad mouse config once the car's ServiceDiscoveryResponse has passed.
+    pub fn mouse(&self) -> Option<crate::mouse::MouseConfig> {
+        self.mouse
     }
 
     /// The navigation status channel declared to the phone, once the car's ServiceDiscoveryResponse has passed.
@@ -103,6 +116,7 @@ impl Patcher {
                     || o.developer_mode
                     || o.leave_to_map
                     || o.nav_hud
+                    || o.touchpad_mouse
             }
             ch => self.sensor == Some(ch),
         }
@@ -119,10 +133,11 @@ impl Patcher {
         let id = u16::from_be_bytes(id);
         match channel {
             0 if id == MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16 => {
-                let (opts, sensor, hud, input, added_key) = (
+                let (opts, sensor, hud, mouse, input, added_key) = (
                     self.opts,
                     &mut self.sensor,
                     &mut self.hud,
+                    &mut self.mouse,
                     &mut self.input,
                     &mut self.nav_key_added,
                 );
@@ -137,6 +152,11 @@ impl Patcher {
                     if opts.nav_hud {
                         *hud = crate::nav::declare(sdr);
                         changed |= hud.is_some();
+                    }
+                    if opts.touchpad_mouse {
+                        let (cfg, added) = crate::mouse::patch_sdr(sdr);
+                        *mouse = cfg;
+                        changed |= added;
                     }
                     changed
                 })
@@ -261,9 +281,35 @@ fn service_kind(s: &Service) -> String {
             .collect();
         return format!("sensors({})", list.join(" "));
     }
-    let kind = if s.input_source_service.is_some() {
-        "input"
-    } else if s.media_source_service.is_some() {
+    if let Some(inp) = s.input_source_service.as_ref() {
+        let ts: Vec<String> = inp
+            .touchscreen
+            .iter()
+            .map(|t| format!("{}x{}({:?})", t.width(), t.height(), t.type_()))
+            .collect();
+        let pads: Vec<String> = inp
+            .touchpad
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}x{}(nav={},abs={},tap={})",
+                    p.width(),
+                    p.height(),
+                    p.ui_navigation(),
+                    p.ui_absolute(),
+                    p.tap_as_select()
+                )
+            })
+            .collect();
+        return format!(
+            "input(disp={} keys={:?} ts=[{}] pad=[{}])",
+            inp.display_id(),
+            inp.keycodes_supported,
+            ts.join(" "),
+            pads.join(" ")
+        );
+    }
+    let kind = if s.media_source_service.is_some() {
         "mic"
     } else if s.bluetooth_service.is_some() {
         "bluetooth"

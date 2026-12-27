@@ -236,6 +236,11 @@ class MainActivity : ComponentActivity() {
 						stringResource(R.string.leave_to_map_desc),
 						prefs::leaveToMap
 					)
+					Toggle(
+						stringResource(R.string.touchpad_mouse),
+						stringResource(R.string.touchpad_mouse_desc),
+						prefs::touchpadMouse
+					)
 					Hint(stringResource(R.string.changes_hint))
 				}
 

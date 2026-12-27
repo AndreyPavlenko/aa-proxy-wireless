@@ -194,6 +194,7 @@ class ProxyService : Service() {
 	override fun onDestroy() {
 		handler.removeCallbacks(stopSoon)
 		unregisterReceiver(Overlay.receiver)
+		Overlay.resetCursor()
 		Overlay.hide()
 		Overlay.broadcast(this, Intent(Overlay.ACTION_STOPPED))
 		synchronized(open) { stop.countDown() }
@@ -354,6 +355,7 @@ class ProxyService : Service() {
 					} finally {
 						Overlay.nav = null
 						nav?.close()
+						Overlay.resetCursor()
 						// A grace elapsing between here and run()'s exit would replace the error status with "Stopped"
 						handler.removeCallbacks(stopSoon)
 						active = false

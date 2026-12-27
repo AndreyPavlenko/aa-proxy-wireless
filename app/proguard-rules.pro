@@ -5,6 +5,7 @@
     public static void stop();
     public static void screen(int, int, int, int, int, int, int);
     public static void nav(int, byte[]);
+    public static void cursor(boolean, float, float, boolean);
 }
 
 # Protobuf Lite finds message fields by name
