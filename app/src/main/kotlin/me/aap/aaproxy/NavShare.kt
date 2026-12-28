@@ -1,12 +1,10 @@
 package me.aap.aaproxy
 
-import android.app.BroadcastOptions
 import android.content.Intent
 import android.icu.text.MeasureFormat
 import android.icu.text.NumberFormat
 import android.icu.util.Measure
 import android.icu.util.MeasureUnit
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.core.os.bundleOf
@@ -27,16 +25,8 @@ internal object NavShare {
 	// The turn and the distance to it come as separate messages: not a new turn with the old distance
 	private const val SETTLE_MS = 100L
 
-	// An app in the background gets only the latest state, not all it missed
-	private val options =
-		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-			BroadcastOptions
-				.makeBasic()
-				.setDeliveryGroupPolicy(BroadcastOptions.DELIVERY_GROUP_POLICY_MOST_RECENT)
-				.toBundle()
-		} else {
-			null
-		}
+	// A route must not keep starting other apps' processes, and an app that was away needs only the latest state
+	private const val FLAGS = Intent.FLAG_RECEIVER_REGISTERED_ONLY or Intent.FLAG_RECEIVER_REPLACE_PENDING
 
 	private val main = Handler(Looper.getMainLooper())
 	private val refresh = Runnable(::send)
@@ -57,11 +47,9 @@ internal object NavShare {
 		if (g == null && !active) return
 		active = g != null
 		val extras = g?.let { extras(it, nav.silentMs, ::text) } ?: mapOf("active" to false)
-		// Only to receivers registered at run time: a route must not keep starting other apps' processes
 		Overlay.app?.sendBroadcast(
-			Intent(ACTION).putExtras(bundleOf(*extras.toList().toTypedArray())),
-			Overlay.PERMISSION,
-			options
+			Intent(ACTION).addFlags(FLAGS).putExtras(bundleOf(*extras.toList().toTypedArray())),
+			Overlay.PERMISSION
 		)
 		if (active) main.postDelayed(refresh, REPEAT_MS)
 	}
@@ -86,6 +74,7 @@ internal object NavShare {
 internal fun extras(g: Guidance, ageMs: Long, text: (Double, Int) -> String): Map<String, Any> {
 	val t = g.turn
 	val p = g.progress
+	val road = t?.road?.ifEmpty { null }
 	return listOf(
 		"active" to true,
 		"age" to ageMs,
@@ -94,11 +83,12 @@ internal fun extras(g: Guidance, ageMs: Long, text: (Double, Int) -> String): Ma
 		// The deprecated event has zeros when there is no roundabout
 		"exit" to t?.exit?.takeIf { it > 0 },
 		"angle" to t?.angle?.takeIf { it > 0 },
-		"road" to t?.road,
-		"cue" to t?.cue?.takeIf { it != t.road },
+		"road" to road,
+		"cue" to t?.cue?.takeIf { it.isNotEmpty() && it != road },
 		"lanes" to t?.lanes?.takeIf { it.isNotEmpty() }?.map(::lane)?.toIntArray(),
 		"then" to t?.then?.type,
-		"meters" to p?.meters,
+		// Protocol 1.7 leaves out 0 m, at the maneuver itself
+		"meters" to (p?.meters ?: 0.takeIf { p?.shown == 0.0 }),
 		"seconds" to p?.seconds?.toInt(),
 		"distance" to p?.let { distance(it, text) },
 		"arrival" to g.arrival?.estimatedTimeAtArrival?.ifEmpty { null },
@@ -106,12 +96,20 @@ internal fun extras(g: Guidance, ageMs: Long, text: (Double, Int) -> String): Ma
 	).mapNotNull { (k, v) -> v?.let { k to it } }.toMap()
 }
 
-/** As the navigation app rounds it, in its unit; else from the meters. */
+/** The distance as the navigation app rounds it, in [Progress.unit]; "1,2" is a fraction, "1,000" is not. */
+private val Progress.shown: Double?
+	get() = display
+		?.takeIf { unit != DistanceUnits.UNKNOWN_DISTANCE_UNIT_VALUE }
+		?.replace(Regex("[.,](?=\\d{3}$)"), "")
+		?.replace(',', '.')
+		?.toDoubleOrNull()
+
+/** [shown], else from the meters. */
 private fun distance(p: Progress, text: (Double, Int) -> String): String? {
-	val shown = p.display?.replace(',', '.')?.toDoubleOrNull()
+	val shown = p.shown
 	val m = p.meters
 	return when {
-		shown != null && p.unit != DistanceUnits.UNKNOWN_DISTANCE_UNIT_VALUE -> text(shown, p.unit)
+		shown != null -> text(shown, p.unit)
 		m == null -> null
 		m < 1000 -> text(m.toDouble(), DistanceUnits.METERS_VALUE)
 		else -> text(m / 1000.0, DistanceUnits.KILOMETERS_P1_VALUE)

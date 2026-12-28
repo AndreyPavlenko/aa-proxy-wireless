@@ -365,7 +365,10 @@ class NavReceiverTest {
 	@Test
 	fun closed() {
 		offer(TURN, LEGACY_TURN)
+		work()
+		offer(DISTANCE, LEGACY_DISTANCE)
 		r.close()
+		assertEquals(2, changes)
 		work()
 		assertNull(r.guidance)
 		offer(TURN, LEGACY_TURN)

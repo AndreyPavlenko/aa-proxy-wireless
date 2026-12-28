@@ -81,7 +81,7 @@ The proxy sends the following broadcasts (guarded by `me.aap.aaproxy.permission.
 
 ### Navigation hints
 
-With **Share navigation hints with apps** on (off by default), the proxy sends `me.aap.aaproxy.action.NAV`, guarded by the same permission, while a route is guided: on every change and at least every 5 s. It goes only to receivers registered at run time (`Context.RECEIVER_EXPORTED`), e.g. from `STARTED` to `STOPPED`. Without a broadcast for 15 s, consider the route ended.
+With **Share navigation hints with apps** on (off by default), the proxy sends `me.aap.aaproxy.action.NAV`, guarded by the same permission, while a route is guided: on every change and at least every 5 s. It goes only to receivers registered at run time (`Context.RECEIVER_EXPORTED`), e.g. from `STARTED` to `STOPPED`. Consider the route ended also on `STOPPED` (the last `NAV` may come after it), without a broadcast for 15 s, or when `age` exceeds 15 s.
 
 When the route or the session ends, one last broadcast has only `active` = `false`. Otherwise the extras are the following; what is unknown is absent. A car with an older Android Auto protocol (1.5) gives no `cue`, `lanes`, `then` and arrival.
 
@@ -95,12 +95,12 @@ When the route or the session ends, one last broadcast has only `active` = `fals
 | `road`, `cue` | `String` | the maneuver's road or the navigation app's text for it ("Toward ..."), and another such text if there is one |
 | `lanes` | `IntArray` | lanes, left to right: a bit `1 << n` for each direction, and `1 << (16 + n)` for those to take; `n`: 1 straight, 2/3 slight left/right, 4/5 left/right, 6/7 sharp left/right, 8/9 U-turn left/right |
 | `then` | `Int` | the maneuver after the next one |
-| `meters`, `seconds` | `Int` | to the next maneuver |
-| `distance` | `String` | the same distance as the navigation app shows it, with the unit ("300 m") |
-| `arrival` | `String` | arrival time as the navigation app shows it |
-| `arrival_seconds` | `Int` | time to the arrival |
+| `meters`, `seconds` | `Int` | to the next maneuver; `seconds` may be absent right at it |
+| `distance` | `String` | the same distance as the navigation app rounds it, with the unit, in the phone's language ("300 m") |
+| `arrival` | `String` | arrival time at the next stop, as the navigation app shows it |
+| `arrival_seconds` | `Int` | time to that arrival |
 
-At the start of a route Google Maps sends the maneuver `TYPE_DEPART` with a `distance` of 0 until the car moves.
+At the start of a route and after a reroute, Google Maps sends the maneuver `TYPE_DEPART` with a distance of 0 until it has the next one.
 
 ## Building from source
 

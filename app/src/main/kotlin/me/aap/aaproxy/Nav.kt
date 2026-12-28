@@ -324,7 +324,7 @@ class NavReceiver(
 	private val log: (String) -> Unit,
 	private val worker: Executor = WORKER,
 	/** [guidance] changed; called on the session thread or the worker, must not block. */
-	private val changed: () -> Unit = {}
+	private val onChange: () -> Unit = {}
 ) {
 	private class Msg(val gen: Int, val id: Int, val body: ByteArray)
 
@@ -402,7 +402,7 @@ class NavReceiver(
 		if (guidance != null) {
 			guidance = null
 			cleared = true
-			changed()
+			onChange()
 		}
 	}
 
@@ -460,7 +460,7 @@ class NavReceiver(
 		val published = synchronized(lock) { (!closed && gen == m.gen).also { if (it) guidance = g } }
 		// Outside the lock: the session thread never waits for the log
 		if (published) {
-			changed()
+			onChange()
 			log("nav: ${g?.summary() ?: "none"}")
 		}
 	}
