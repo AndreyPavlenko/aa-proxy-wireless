@@ -1,10 +1,12 @@
 package me.aap.aaproxy
 
+import android.app.BroadcastOptions
 import android.content.Intent
 import android.icu.text.MeasureFormat
 import android.icu.text.NumberFormat
 import android.icu.util.Measure
 import android.icu.util.MeasureUnit
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.core.os.bundleOf
@@ -24,6 +26,17 @@ internal object NavShare {
 
 	// The turn and the distance to it come as separate messages: not a new turn with the old distance
 	private const val SETTLE_MS = 100L
+
+	// An app in the background gets only the latest state, not all it missed
+	private val options =
+		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+			BroadcastOptions
+				.makeBasic()
+				.setDeliveryGroupPolicy(BroadcastOptions.DELIVERY_GROUP_POLICY_MOST_RECENT)
+				.toBundle()
+		} else {
+			null
+		}
 
 	private val main = Handler(Looper.getMainLooper())
 	private val refresh = Runnable(::send)
@@ -47,7 +60,8 @@ internal object NavShare {
 		// Only to receivers registered at run time: a route must not keep starting other apps' processes
 		Overlay.app?.sendBroadcast(
 			Intent(ACTION).putExtras(bundleOf(*extras.toList().toTypedArray())),
-			Overlay.PERMISSION
+			Overlay.PERMISSION,
+			options
 		)
 		if (active) main.postDelayed(refresh, REPEAT_MS)
 	}
@@ -80,7 +94,7 @@ internal fun extras(g: Guidance, ageMs: Long, text: (Double, Int) -> String): Ma
 		"exit" to t?.exit,
 		"angle" to t?.angle,
 		"road" to t?.road,
-		"cue" to t?.cue,
+		"cue" to t?.cue?.takeIf { it != t.road },
 		"lanes" to t?.lanes?.takeIf { it.isNotEmpty() }?.map(::lane)?.toIntArray(),
 		"then" to t?.then?.type,
 		"meters" to p?.meters,

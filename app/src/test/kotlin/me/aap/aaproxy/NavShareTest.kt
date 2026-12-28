@@ -59,6 +59,16 @@ class NavShareTest {
 		)
 	}
 
+	/** Google Maps often sends the same text as the road and the cue. */
+	@Test
+	fun sameCue() {
+		val step = NavigationState.parseFrom(hex(MODERN_STATE)).getSteps(0)
+		val road = step.road.toBuilder().setName("Toward X")
+		val e = share(Guidance(false, Turn.Modern(step.toBuilder().setRoad(road).build(), null), null, null))
+		assertEquals("Toward X", e["road"])
+		assertEquals(null, e["cue"])
+	}
+
 	/** Without a displayed distance, from the meters. */
 	@Test
 	fun distance() {

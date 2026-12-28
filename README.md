@@ -92,7 +92,7 @@ When the route or the session ends, one last broadcast has only `active` = `fals
 | `rerouting` | `Boolean` | the route is being recalculated: no instructions until the new one |
 | `maneuver` | `Int` | the next maneuver, as `androidx.car.app.navigation.model.Maneuver.TYPE_*`; `0` if unknown |
 | `exit`, `angle` | `Int` | roundabout exit number and angle in degrees |
-| `road`, `cue` | `String` | the maneuver's road, and the navigation app's text ("Toward ...") |
+| `road`, `cue` | `String` | the maneuver's road or the navigation app's text for it ("Toward ..."), and another such text if there is one |
 | `lanes` | `IntArray` | lanes, left to right: a bit `1 << n` for each direction, and `1 << (16 + n)` for those to take; `n`: 1 straight, 2/3 slight left/right, 4/5 left/right, 6/7 sharp left/right, 8/9 U-turn left/right |
 | `then` | `Int` | the maneuver after the next one |
 | `meters`, `seconds` | `Int` | to the next maneuver |
