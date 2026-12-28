@@ -3,6 +3,7 @@ package me.aap.aaproxy
 import me.aap.aaproxy.proto.NavEvents.NavigationCurrentPosition
 import me.aap.aaproxy.proto.NavEvents.NavigationManeuver.NavigationType
 import me.aap.aaproxy.proto.NavEvents.NavigationNextTurnDistanceEvent
+import me.aap.aaproxy.proto.NavEvents.NavigationNextTurnEvent
 import me.aap.aaproxy.proto.NavEvents.NavigationState
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -56,6 +57,23 @@ class NavShareTest {
 		assertEquals(
 			mapOf("active" to true, "age" to 7L, "rerouting" to true),
 			share(Guidance(true, null, null, null))
+		)
+	}
+
+	/** The start of a route as Google Maps sends it with protocol 1.5. */
+	@Test
+	fun legacyZeros() {
+		val turn =
+			NavigationNextTurnEvent
+				.newBuilder()
+				.setRoad("Str. Test")
+				.setEvent(NavigationNextTurnEvent.NextTurnEnum.DEPART_VALUE)
+				.setTurnNumber(0)
+				.setTurnAngle(0)
+				.build()
+		assertEquals(
+			mapOf("active" to true, "age" to 7L, "rerouting" to false, "maneuver" to 1, "road" to "Str. Test"),
+			share(Guidance(false, Turn.Legacy(turn), null, null))
 		)
 	}
 

@@ -91,8 +91,9 @@ internal fun extras(g: Guidance, ageMs: Long, text: (Double, Int) -> String): Ma
 		"age" to ageMs,
 		"rerouting" to g.rerouting,
 		"maneuver" to t?.maneuver,
-		"exit" to t?.exit,
-		"angle" to t?.angle,
+		// The deprecated event has zeros when there is no roundabout
+		"exit" to t?.exit?.takeIf { it > 0 },
+		"angle" to t?.angle?.takeIf { it > 0 },
 		"road" to t?.road,
 		"cue" to t?.cue?.takeIf { it != t.road },
 		"lanes" to t?.lanes?.takeIf { it.isNotEmpty() }?.map(::lane)?.toIntArray(),
