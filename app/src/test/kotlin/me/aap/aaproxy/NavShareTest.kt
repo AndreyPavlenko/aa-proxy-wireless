@@ -1,0 +1,68 @@
+package me.aap.aaproxy
+
+import me.aap.aaproxy.proto.NavEvents.NavigationCurrentPosition
+import me.aap.aaproxy.proto.NavEvents.NavigationManeuver.NavigationType
+import me.aap.aaproxy.proto.NavEvents.NavigationNextTurnDistanceEvent
+import me.aap.aaproxy.proto.NavEvents.NavigationState
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class NavShareTest {
+	private fun share(g: Guidance) = extras(g, 7) { v, unit -> "$v/$unit" }
+
+	private fun legacy(meters: Int) =
+		Progress.Legacy(NavigationNextTurnDistanceEvent.newBuilder().setDistanceMeters(meters).build())
+
+	@Test
+	fun everything() {
+		val state = NavigationState.parseFrom(hex(MODERN_STATE))
+		val position = NavigationCurrentPosition.parseFrom(hex(POSITION_FULL))
+		val e =
+			share(
+				Guidance(
+					false,
+					Turn.Modern(state.getSteps(0), state.getSteps(1)),
+					Progress.Modern(position.stepDistance),
+					position.getDestinationDistances(0)
+				)
+			)
+		// NORMAL_LEFT; STRAIGHT to take, SLIGHT_RIGHT
+		assertArrayEquals(intArrayOf(1 shl 4, (1 shl 1) or (1 shl 17) or (1 shl 3)), e["lanes"] as IntArray)
+		assertEquals(
+			mapOf(
+				"active" to true,
+				"age" to 7L,
+				"rerouting" to false,
+				"maneuver" to NavigationType.ROUNDABOUT_ENTER_AND_EXIT_CCW_VALUE,
+				"exit" to 2,
+				"angle" to 90,
+				"road" to "Bd. Test",
+				"cue" to "Toward X",
+				"then" to NavigationType.TURN_NORMAL_LEFT_VALUE,
+				"meters" to 40,
+				"seconds" to 16,
+				"distance" to "40.0/1",
+				"arrival" to "20:57",
+				"arrival_seconds" to 838
+			),
+			e - "lanes"
+		)
+	}
+
+	/** What is unknown is absent, not a zero or an empty string. */
+	@Test
+	fun unknown() {
+		assertEquals(
+			mapOf("active" to true, "age" to 7L, "rerouting" to true),
+			share(Guidance(true, null, null, null))
+		)
+	}
+
+	/** Without a displayed distance, from the meters. */
+	@Test
+	fun distance() {
+		assertEquals("999.0/1", share(Guidance(false, null, legacy(999), null))["distance"])
+		assertEquals("1.8/3", share(Guidance(false, null, legacy(1800), null))["distance"])
+	}
+}

@@ -332,8 +332,7 @@ class ProxyService : Service() {
 				val started = SystemClock.elapsedRealtime()
 				// Once for the whole session: the receiver, the flags and the core's logging agree
 				val diag = Diag.on
-				// Only logged for now: of no use without detailed logging
-				val nav = if (prefs.navHud && diag) NavReceiver({ Log.i(TAG, it) }) else null
+				val nav = if (prefs.navShare) NavReceiver({ if (diag) Log.i(TAG, it) }, changed = NavShare::changed) else null
 				val err =
 					try {
 						active = true

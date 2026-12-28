@@ -23,6 +23,7 @@ An Android port of [aa-proxy-rs](https://github.com/aa-proxy/aa-proxy-rs). Many 
 - **Return to the map when the car turns off** — when the car disappears or ends the session, the proxy presses the car's Navigation key before ending the session, so a session that ends on a full-screen app (e.g. Fermata) does not make the next connection fail. To allow this, the proxy tells Android Auto that the car has a Navigation key (and keeps that key out of the key bindings Android Auto asks of the car). On by default. Whether this is on or not, when the car disappears without saying goodbye, the proxy says goodbye to Android Auto in the car's name.
 - **Keep the car connected when Android Auto restarts** — if Android Auto crashes mid-session, the proxy holds the car's connection and resumes on it once Android Auto is back (it waits up to about 8 seconds), instead of reconnecting from scratch. Always on.
 - **On-screen notifications API** — allows other apps to draw overlay bitmaps on the car screen.
+- **Navigation hints API** — sends turn-by-turn data (maneuver, distance, street) to apps that show it in their own UI on the car screen, without re-encoding the video. Off by default.
 - **Automatic updates** — optional daily check against GitHub Releases.
 
 ## Setup
@@ -77,6 +78,29 @@ The proxy sends the following broadcasts (guarded by `me.aap.aaproxy.permission.
   - `view_x`, `view_y`, `view_width`, `view_height`: visible area inside the video frame.
   - `dpi`: effective screen density.
 - `me.aap.aaproxy.action.STOPPED` — sent when the proxy stops.
+
+### Navigation hints
+
+With **Share navigation hints with apps** on (off by default), the proxy sends `me.aap.aaproxy.action.NAV`, guarded by the same permission, while a route is guided: on every change and at least every 5 s. It goes only to receivers registered at run time (`Context.RECEIVER_EXPORTED`), e.g. from `STARTED` to `STOPPED`. Without a broadcast for 15 s, consider the route ended.
+
+When the route or the session ends, one last broadcast has only `active` = `false`. Otherwise the extras are the following; what is unknown is absent. A car with an older Android Auto protocol (1.5) gives no `cue`, `lanes`, `then` and arrival.
+
+| Extra | Type | Meaning |
+| --- | --- | --- |
+| `active` | `Boolean` | `true` |
+| `age` | `Long` | ms since the navigation app's last message |
+| `rerouting` | `Boolean` | the route is being recalculated: no instructions until the new one |
+| `maneuver` | `Int` | the next maneuver, as `androidx.car.app.navigation.model.Maneuver.TYPE_*`; `0` if unknown |
+| `exit`, `angle` | `Int` | roundabout exit number and angle in degrees |
+| `road`, `cue` | `String` | the maneuver's road, and the navigation app's text ("Toward ...") |
+| `lanes` | `IntArray` | lanes, left to right: a bit `1 << n` for each direction, and `1 << (16 + n)` for those to take; `n`: 1 straight, 2/3 slight left/right, 4/5 left/right, 6/7 sharp left/right, 8/9 U-turn left/right |
+| `then` | `Int` | the maneuver after the next one |
+| `meters`, `seconds` | `Int` | to the next maneuver |
+| `distance` | `String` | the same distance as the navigation app shows it, with the unit ("300 m") |
+| `arrival` | `String` | arrival time as the navigation app shows it |
+| `arrival_seconds` | `Int` | time to the arrival |
+
+At the start of a route Google Maps sends the maneuver `TYPE_DEPART` with a `distance` of 0 until the car moves.
 
 ## Building from source
 
