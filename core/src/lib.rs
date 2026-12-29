@@ -8,6 +8,7 @@ mod frame;
 mod h264;
 #[cfg(target_os = "android")]
 mod jni;
+pub mod mic;
 pub mod nav;
 pub mod overlay;
 pub mod patch;
@@ -34,10 +35,13 @@ pub fn run(
     diag: bool,
     codec: Option<Box<dyn overlay::Codec>>,
     nav: Option<Box<dyn nav::NavSink>>,
+    mic: Option<Box<dyn mic::MicSink>>,
 ) -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .build()?
-        .block_on(proxy::run(phone, car, cert_dir, opts, diag, codec, nav))
+        .block_on(proxy::run(
+            phone, car, cert_dir, opts, diag, codec, nav, mic,
+        ))
 }

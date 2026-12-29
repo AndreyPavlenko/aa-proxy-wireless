@@ -1,8 +1,9 @@
 //! JNI entry points for `me.aap.aaproxy.Native`, `me.aap.aaproxy.Overlay` upcalls and logcat logging.
 
+use crate::mic::MicSink;
 use crate::nav::NavSink;
 use crate::overlay::{self, Codec, FAILED, HDR};
-use crate::patch::FLAG_NAV_HUD;
+use crate::patch::{FLAG_NAV_HUD, FLAG_PHONE_MIC};
 use crate::Opts;
 use jni::errors::LogErrorAndDefault;
 use jni::objects::{Global, JByteArray, JByteBuffer, JClass, JString};
@@ -66,19 +67,21 @@ fn init_log() {
 struct Jni {
     vm: JavaVM,
     class: Global<JClass<'static>>,
+    tag: &'static str,
 }
 
 impl Jni {
-    /// `Overlay` for the upcalls, from a class resolved by a Java-initiated call (like `Native.run`, the only kind that
+    /// Wraps a Java class resolved during a Java-initiated call (like `Native.run`, the only kind that
     /// sees app classes); None, logged, on failure.
-    fn new(env: &mut Env, class: &JClass) -> Option<Self> {
+    fn new(env: &mut Env, class: &JClass, tag: &'static str) -> Option<Self> {
         let jni = (|| {
             Ok::<_, jni::errors::Error>(Jni {
                 class: env.new_global_ref(class)?,
                 vm: env.get_java_vm()?,
+                tag,
             })
         })();
-        jni.map_err(|e| warn!("overlay unavailable: {e}")).ok()
+        jni.map_err(|e| warn!("{tag} unavailable: {e}")).ok()
     }
 
     /// Runs one upcall in its own local frame (`Native.run` never returns during a session);
@@ -109,7 +112,7 @@ impl Jni {
                 }
                 res
             })
-            .map_err(|e| warn!("overlay: {name}: {e}"))
+            .map_err(|e| warn!("{}: {name}: {e}", self.tag))
             .ok()
     }
 }
@@ -188,7 +191,7 @@ impl NavJni {
             env.exception_clear();
             return None;
         }
-        Jni::new(env, class).map(Self)
+        Jni::new(env, class, "nav").map(Self)
     }
 }
 
@@ -211,6 +214,49 @@ impl NavSink for NavJni {
                 .map(drop)
             })
             .is_some()
+    }
+}
+
+/// Pull-based phone microphone capture backed by `me.aap.aaproxy.PhoneMic`, reusing [`Jni`].
+struct MicJni(Jni);
+
+impl MicSink for MicJni {
+    fn start(&mut self, sample_rate: u32, channels: u8) -> bool {
+        self.0
+            .call(jni_str!("start"), |env, class| {
+                let args = [(sample_rate as jint).into(), (channels as jint).into()];
+                env.call_static_method(class, jni_str!("start"), jni_sig!("(II)Z"), &args)?
+                    .z()
+            })
+            .unwrap_or(false)
+    }
+
+    fn read(&mut self, dst: &mut [u8]) -> usize {
+        if dst.is_empty() {
+            return 0;
+        }
+        self.0
+            .call(jni_str!("read"), |env, class| {
+                // SAFETY: `dst` stays valid for the duration of the synchronous JNI call.
+                let buf = unsafe { env.new_direct_byte_buffer(dst.as_mut_ptr(), dst.len())? };
+                let n = env
+                    .call_static_method(
+                        class,
+                        jni_str!("read"),
+                        jni_sig!("(Ljava/nio/ByteBuffer;)I"),
+                        &[(&buf).into()],
+                    )?
+                    .i()?;
+                Ok(usize::try_from(n).unwrap_or(0).min(dst.len()))
+            })
+            .unwrap_or(0)
+    }
+
+    fn stop(&mut self) {
+        self.0.call(jni_str!("stop"), |env, class| {
+            env.call_static_method(class, jni_str!("stop"), jni_sig!("()V"), &[])
+                .map(drop)
+        });
     }
 }
 
@@ -293,7 +339,7 @@ pub extern "system" fn Java_me_aap_aaproxy_Native_run<'local>(
             .ok();
         let codec = overlay
             .as_ref()
-            .and_then(|c| Jni::new(env, c))
+            .and_then(|c| Jni::new(env, c, "overlay"))
             .map(|j| Box::new(j) as Box<dyn Codec>);
         // Resolved before the session, which declares the channel only with a receiver
         let nav = overlay
@@ -301,6 +347,18 @@ pub extern "system" fn Java_me_aap_aaproxy_Native_run<'local>(
             .filter(|_| flags & FLAG_NAV_HUD != 0)
             .and_then(|c| NavJni::new(env, c))
             .map(|n| Box::new(n) as Box<dyn NavSink>);
+        let mic = (flags & FLAG_PHONE_MIC != 0)
+            .then(|| {
+                env.find_class(jni_str!("me/aap/aaproxy/PhoneMic"))
+                    .map_err(|e| {
+                        env.exception_clear();
+                        warn!("phone mic unavailable: {e}");
+                    })
+                    .ok()
+                    .and_then(|c| Jni::new(env, &c, "mic"))
+                    .map(|j| Box::new(MicJni(j)) as Box<dyn MicSink>)
+            })
+            .flatten();
         let res = match cert_dir.try_to_string(env) {
             Ok(dir) => catch_unwind(AssertUnwindSafe(|| {
                 crate::run(
@@ -311,6 +369,7 @@ pub extern "system" fn Java_me_aap_aaproxy_Native_run<'local>(
                     diag != 0,
                     codec,
                     nav,
+                    mic,
                 )
                 .map_err(|e| e.to_string())
             }))

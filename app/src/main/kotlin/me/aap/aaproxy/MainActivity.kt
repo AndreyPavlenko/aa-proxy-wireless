@@ -77,6 +77,7 @@ class MainActivity : ComponentActivity() {
 	private var car by mutableStateOf<String?>(null)
 	private var association by mutableStateOf<AssociationInfo?>(null)
 	private var granted by mutableStateOf(false)
+	private var micGranted by mutableStateOf(false)
 	private var message by mutableStateOf("")
 
 	private val perms = registerForActivityResult(RequestMultiplePermissions()) { refresh() }
@@ -87,7 +88,9 @@ class MainActivity : ComponentActivity() {
 		super.onCreate(savedInstanceState)
 		car = prefs.carAddress
 		// Not again on recreation (rotation)
-		if (savedInstanceState == null) perms.launch(PERMS)
+		if (savedInstanceState == null) {
+			perms.launch(PERMS + if (prefs.phoneMic) arrayOf(permission.RECORD_AUDIO) else emptyArray())
+		}
 		setContent {
 			AppTheme { Screen() }
 		}
@@ -101,6 +104,7 @@ class MainActivity : ComponentActivity() {
 	@SuppressLint("MissingPermission")
 	private fun refresh() {
 		granted = PERMS.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+		micGranted = checkSelfPermission(permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 		devices =
 			if (checkSelfPermission(permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) {
 				getSystemService(BluetoothManager::class.java).adapter.bondedDevices.toList()
@@ -236,6 +240,18 @@ class MainActivity : ComponentActivity() {
 						stringResource(R.string.leave_to_map_desc),
 						prefs::leaveToMap
 					)
+					Toggle(
+						stringResource(R.string.phone_mic),
+						stringResource(R.string.phone_mic_desc),
+						prefs::phoneMic
+					) {
+						if (prefs.phoneMic && !micGranted) perms.launch(arrayOf(permission.RECORD_AUDIO))
+					}
+					if (prefs.phoneMic && !micGranted) {
+						FilledTonalButton({ perms.launch(arrayOf(permission.RECORD_AUDIO)) }) {
+							Text(stringResource(R.string.phone_mic_perm))
+						}
+					}
 					Hint(stringResource(R.string.changes_hint))
 				}
 
