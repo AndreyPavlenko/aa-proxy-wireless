@@ -320,7 +320,12 @@ internal class NavTracker {
  * the session thread never parses, logs or waits for capacity. Pending messages are bounded; on overflow or a reset,
  * everything pending and published is dropped at once (a new generation).
  */
-class NavReceiver(private val log: (String) -> Unit, private val worker: Executor = WORKER) {
+class NavReceiver(
+	private val log: (String) -> Unit,
+	private val worker: Executor = WORKER,
+	/** [guidance] changed; called on the session thread or the worker, must not block. */
+	private val onChange: () -> Unit = {}
+) {
 	private class Msg(val gen: Int, val id: Int, val body: ByteArray)
 
 	private val lock = Any()
@@ -344,6 +349,12 @@ class NavReceiver(private val log: (String) -> Unit, private val worker: Executo
 	var guidance: Guidance? = null
 		private set
 
+	@Volatile
+	private var heard = System.nanoTime()
+
+	/** Time since the phone's last message, changed state or not. */
+	val silentMs get() = (System.nanoTime() - heard) / 1_000_000
+
 	/** Session thread: one message (its body without the id), or with a null body an immediate reset. */
 	fun offer(id: Int, body: ByteArray?) {
 		val start =
@@ -352,6 +363,7 @@ class NavReceiver(private val log: (String) -> Unit, private val worker: Executo
 				if (body == null) {
 					clear()
 				} else {
+					heard = System.nanoTime()
 					if (queue.size >= MAX_PENDING || bytes + body.size > MAX_PENDING_BYTES) {
 						// Behind: drop the backlog and what was shown, and go on from this message
 						dropped += queue.size
@@ -390,6 +402,7 @@ class NavReceiver(private val log: (String) -> Unit, private val worker: Executo
 		if (guidance != null) {
 			guidance = null
 			cleared = true
+			onChange()
 		}
 	}
 
@@ -446,7 +459,10 @@ class NavReceiver(private val log: (String) -> Unit, private val worker: Executo
 		val g = tracker.view()
 		val published = synchronized(lock) { (!closed && gen == m.gen).also { if (it) guidance = g } }
 		// Outside the lock: the session thread never waits for the log
-		if (published) log("nav: ${g?.summary() ?: "none"}")
+		if (published) {
+			onChange()
+			log("nav: ${g?.summary() ?: "none"}")
+		}
 	}
 
 	companion object {

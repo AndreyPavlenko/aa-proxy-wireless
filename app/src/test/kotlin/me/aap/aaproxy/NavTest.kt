@@ -48,14 +48,14 @@ private const val LEGACY_DISTANCE_2 = "088407102d1884072001"
 
 // Step 1: ROUNDABOUT_ENTER_AND_EXIT_CCW exit 2 at 90°, road "Bd. Test", lanes [NORMAL_LEFT] [STRAIGHT (highlighted),
 // SLIGHT_RIGHT], cue "Toward X"; step 2: TURN_NORMAL_LEFT
-private const val MODERN_STATE =
+internal const val MODERN_STATE =
 	"0a320a0608221002185a120a0a0842642e20546573741a040a0208041a0a0a04080110010a020803220a0a08546f7761726420580a040a020807"
 
 // One step: maneuver 12345 (unnamed) exit 2, an unknown field 50 in the step; unknown fields 99 and 100 at the top
 private const val MODERN_STATE_UNKNOWN = "0a0a0a0508b9601002900305980601a206027a7a"
 
 // Step distance 40 m, "40" METERS, 16 s; arrival "20:57" in 838 s
-private const val POSITION_FULL = "0a0c0a0808281202343018011010120a120532303a353718c606"
+internal const val POSITION_FULL = "0a0c0a0808281202343018011010120a120532303a353718c606"
 
 // Step distance 5 m, 0 s
 private const val POSITION_ZERO_TIME = "0a060a0208051000"
@@ -72,7 +72,7 @@ private const val STATE_NO_MANEUVER = "0a0512030a0158"
 // A step distance with nothing in it
 private const val POSITION_EMPTY_STEP = "0a00"
 
-private fun hex(s: String) = ByteArray(s.length / 2) { s.substring(2 * it, 2 * it + 2).toInt(16).toByte() }
+internal fun hex(s: String) = ByteArray(s.length / 2) { s.substring(2 * it, 2 * it + 2).toInt(16).toByte() }
 
 class NavTrackerTest {
 	private val t = NavTracker()
@@ -278,13 +278,15 @@ class NavReceiverTest {
 
 	// Runs when a line is logged, in the middle of the worker's round
 	private var onLog: (String) -> Unit = {}
+	private var changes = 0
 	private val r =
 		NavReceiver(
 			{
 				logs.add(it)
 				onLog(it)
 			},
-			Executor { tasks.add(it) }
+			Executor { tasks.add(it) },
+			{ changes++ }
 		)
 
 	private fun offer(id: Int, body: String) = r.offer(id, hex(body))
@@ -303,6 +305,7 @@ class NavReceiverTest {
 		offer(TURN, LEGACY_TURN)
 		work()
 		assertEquals(1, logs.count { it.startsWith("nav: rerouting=") })
+		assertEquals(1, changes)
 	}
 
 	/** A reset drops what is pending and what was published at once. */
@@ -313,6 +316,7 @@ class NavReceiverTest {
 		offer(DISTANCE, LEGACY_DISTANCE)
 		r.offer(STOP, null)
 		assertNull(r.guidance)
+		assertEquals(2, changes)
 		work()
 		assertNull(r.guidance)
 	}
@@ -361,7 +365,10 @@ class NavReceiverTest {
 	@Test
 	fun closed() {
 		offer(TURN, LEGACY_TURN)
+		work()
+		offer(DISTANCE, LEGACY_DISTANCE)
 		r.close()
+		assertEquals(2, changes)
 		work()
 		assertNull(r.guidance)
 		offer(TURN, LEGACY_TURN)

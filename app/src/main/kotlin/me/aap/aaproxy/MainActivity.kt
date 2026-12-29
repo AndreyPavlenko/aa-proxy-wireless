@@ -236,6 +236,7 @@ class MainActivity : ComponentActivity() {
 						stringResource(R.string.leave_to_map_desc),
 						prefs::leaveToMap
 					)
+					Toggle(stringResource(R.string.nav_share), stringResource(R.string.nav_share_desc), prefs::navShare)
 					Hint(stringResource(R.string.changes_hint))
 				}
 
@@ -248,7 +249,6 @@ class MainActivity : ComponentActivity() {
 						lifecycleScope.launch(Dispatchers.IO) { Diag.update(applicationContext) }
 					}
 					Hint(stringResource(R.string.diag_bt))
-					Toggle(stringResource(R.string.nav_log), stringResource(R.string.nav_log_desc), prefs::navHud)
 					var target by remember { mutableStateOf(prefs.testHeadUnit) }
 					OutlinedTextField(
 						target,
