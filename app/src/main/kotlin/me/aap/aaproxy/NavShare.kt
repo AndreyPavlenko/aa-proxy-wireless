@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import androidx.core.os.bundleOf
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import me.aap.aaproxy.proto.NavEvents.NavigationDistance.DistanceUnits
 import me.aap.aaproxy.proto.NavEvents.NavigationLane
 
@@ -31,17 +32,23 @@ internal object NavShare {
 	private val main = Handler(Looper.getMainLooper())
 	private val refresh = Runnable(::send)
 
+	// Not restarted by further changes: a cluster may take them more often than SETTLE_MS
+	private val settling = AtomicBoolean()
+
 	// Main thread
 	private var active = false
 
 	/** Any thread: the state may have changed. */
 	fun changed() {
+		if (settling.getAndSet(true)) return
 		main.removeCallbacks(refresh)
 		main.postDelayed(refresh, SETTLE_MS)
 	}
 
 	private fun send() {
+		// In this order: a post of changed() must not be removed with settling left set
 		main.removeCallbacks(refresh)
+		settling.set(false)
 		val nav = Overlay.nav
 		val g = nav?.guidance
 		if (g == null && !active) return

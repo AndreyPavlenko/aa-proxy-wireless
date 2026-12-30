@@ -1,7 +1,7 @@
-//! Navigation status (instrument cluster) channel that the proxy declares to the phone on the car's behalf (when the car
-//! has none), so that Android Auto streams turn-by-turn data to the proxy. The channel is the proxy's own: nothing on it
-//! reaches the car. The core terminates it (opening, reassembly, closing) and hands each navigation message, unparsed, to
-//! the app ([`NavSink`]), which owns the navigation state.
+//! Navigation status (instrument cluster) channel, on which Android Auto streams turn-by-turn data. If the car has none,
+//! the proxy declares one to the phone on the car's behalf: nothing on it reaches the car, the core terminates it (opening,
+//! reassembly, closing). The car's own channel is only listened to: everything on it is relayed as is. Either way each
+//! navigation message is handed, unparsed, to the app ([`NavSink`]), which owns the navigation state.
 //! SPDX-License-Identifier: GPL-2.0-only
 
 use crate::frame::{Header, FIRST, LAST, MASK};
@@ -32,15 +32,25 @@ fn supported(id: u16) -> bool {
         .contains(&id)
 }
 
-/// Adds a navigation status service to `sdr` unless the car declares one; returns its channel. None leaves `sdr` unchanged.
-pub fn declare(sdr: &mut ServiceDiscoveryResponse) -> Option<u8> {
-    if sdr
+/// The navigation status channel of a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel {
+    /// Declared by the proxy, which answers the phone on it.
+    Proxy(u8),
+    /// The car's own: relayed as is, only listened to.
+    Car(u8),
+}
+
+/// The car's navigation status channel, else one added to `sdr`. `sdr` is unchanged unless [`Channel::Proxy`] is returned.
+pub fn declare(sdr: &mut ServiceDiscoveryResponse) -> Option<Channel> {
+    if let Some(s) = sdr
         .services
         .iter()
-        .any(|s| s.navigation_status_service.is_some())
+        .find(|s| s.navigation_status_service.is_some())
     {
-        info!("nav: the car has its own navigation status service; none declared");
-        return None;
+        let ch = u8::try_from(s.id()).ok().filter(|&c| c != 0)?;
+        info!("nav: listening to the car's own navigation status channel {ch}");
+        return Some(Channel::Car(ch));
     }
     // After the car's highest id, in case it uses ids it did not declare (by fixed slots); else the first free one
     let used: Vec<i32> = sdr.services.iter().map(|s| s.id()).collect();
@@ -65,7 +75,7 @@ pub fn declare(sdr: &mut ServiceDiscoveryResponse) -> Option<u8> {
     n.set_type(InstrumentClusterType::ENUM);
     sdr.services.push(s);
     info!("nav: navigation status channel {ch} declared to the phone");
-    Some(ch)
+    Some(Channel::Proxy(ch))
 }
 
 /// A message arriving in several frames.
@@ -77,9 +87,9 @@ struct Partial {
     buf: Vec<u8>,
 }
 
-/// The phone side of the proxy's navigation status channel.
+/// The phone side of the navigation status channel.
 pub struct Nav {
-    ch: Option<u8>,
+    ch: Option<Channel>,
     /// None without a receiver in the app, or once delivery to it failed: the channel is still consumed.
     sink: Option<Box<dyn NavSink>>,
     partial: Option<Partial>,
@@ -105,11 +115,11 @@ impl Nav {
         self.sink.is_some()
     }
 
-    pub fn channel(&self) -> Option<u8> {
+    pub fn channel(&self) -> Option<Channel> {
         self.ch
     }
 
-    pub fn set_channel(&mut self, ch: Option<u8>) {
+    pub fn set_channel(&mut self, ch: Option<Channel>) {
         self.ch = ch;
     }
 
@@ -121,9 +131,9 @@ impl Nav {
         }
     }
 
-    /// One phone->car frame on the channel (never relayed). Returns a reply for the phone: its frame flags and message.
-    /// A message that cannot be used (oversized, truncated, a continuation without its first frame) is dropped up to the
-    /// next first frame: the channel is the proxy's own, not worth the session.
+    /// One phone->car frame on the channel. Returns a reply for the phone, only on the proxy's own channel: its frame flags
+    /// and message. A message that cannot be used (oversized, truncated, a continuation without its first frame) is dropped
+    /// up to the next first frame: navigation data is not worth the session.
     pub fn phone(&mut self, h: Header, plain: &[u8]) -> Option<(u8, Vec<u8>)> {
         if h.flags & FIRST != 0 {
             if self.partial.take().is_some() {
@@ -173,8 +183,12 @@ impl Nav {
         let id = u16::from_be_bytes(*id);
         match id {
             x if x == MESSAGE_CHANNEL_OPEN_REQUEST as u16 => {
+                // The car answers on its own
+                let Some(Channel::Proxy(ch)) = self.ch else {
+                    return None;
+                };
                 let ok = ChannelOpenRequest::parse_from_bytes(body)
-                    .is_ok_and(|r| Some(r.service_id()) == self.ch.map(i32::from));
+                    .is_ok_and(|r| r.service_id() == i32::from(ch));
                 let status = if ok {
                     info!("nav: phone opened the channel");
                     MessageStatus::STATUS_SUCCESS
@@ -270,7 +284,7 @@ pub(crate) mod tests {
     fn nav() -> (Nav, Log) {
         let (sink, log) = recorder(usize::MAX);
         let mut nav = Nav::new(Some(sink));
-        nav.set_channel(Some(CH));
+        nav.set_channel(Some(Channel::Proxy(CH)));
         (nav, log)
     }
 
@@ -316,14 +330,14 @@ pub(crate) mod tests {
             s.set_id(id);
             full.services.push(s);
         }
-        assert_eq!(declare(&mut full), Some(2));
+        assert_eq!(declare(&mut full), Some(Channel::Proxy(2)));
         let mut sdr = ServiceDiscoveryResponse::new();
         for id in [1, 2, 4] {
             let mut s = Service::new();
             s.set_id(id);
             sdr.services.push(s);
         }
-        assert_eq!(declare(&mut sdr), Some(5));
+        assert_eq!(declare(&mut sdr), Some(Channel::Proxy(5)));
         let n = sdr
             .services
             .last()
@@ -333,8 +347,12 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(n.type_(), InstrumentClusterType::ENUM);
         assert_eq!(n.minimum_interval_ms(), MIN_INTERVAL_MS);
-        // The car's own (or an already added) service: left alone
-        assert_eq!(declare(&mut sdr), None);
+        // The car's own (or an already added) service: left alone, listened to if its id is a channel
+        assert_eq!(declare(&mut sdr), Some(Channel::Car(5)));
+        for id in [0, 256] {
+            sdr.services.last_mut().unwrap().set_id(id);
+            assert_eq!(declare(&mut sdr), None);
+        }
         assert_eq!(sdr.services.len(), 4);
     }
 
@@ -348,7 +366,9 @@ pub(crate) mod tests {
                 s.set_id(id);
                 sdr.services.push(s);
             }
-            let ch = declare(&mut sdr).unwrap();
+            let Some(Channel::Proxy(ch)) = declare(&mut sdr) else {
+                panic!()
+            };
             assert!(ch > 0 && !ids.contains(&i32::from(ch)));
         }
         let mut sdr = ServiceDiscoveryResponse::new();
@@ -444,7 +464,7 @@ pub(crate) mod tests {
     fn failed_delivery() {
         let (sink, log) = recorder(2);
         let mut nav = Nav::new(Some(sink));
-        nav.set_channel(Some(CH));
+        nav.set_channel(Some(Channel::Proxy(CH)));
         whole(&mut nav, b"\x80\x03\x08\x01");
         whole(&mut nav, b"\x80\x03\x08\x02");
         whole(&mut nav, b"\x80\x03\x08\x03");

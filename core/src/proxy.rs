@@ -2,7 +2,7 @@
 // Ported from aa-proxy-rs mitm.rs proxy() (Copyright (C) Mariusz Białończyk and aa-proxy-rs contributors), GPL-2.0-only.
 
 use crate::frame::{self, Header, ENCRYPTED, FIRST, LAST, MASK};
-use crate::nav::{Nav, NavSink};
+use crate::nav::{Channel, Nav, NavSink};
 use crate::overlay::{Codec, Overlay};
 use crate::patch::{log_services, Opts, Patcher};
 use crate::protos::key_event::Key;
@@ -475,7 +475,7 @@ fn pump(
     dst: &mut Side,
     mut rw: Option<&mut Rewriter>,
     ov: &mut Overlay,
-    // Phone side: the proxy's own navigation status channel, answered here and never relayed to the car
+    // Phone side: the navigation status channel; the proxy's own is answered here and never relayed to the car
     mut nav: Option<&mut Nav>,
     // Phone side: key binding requests that must not ask the car for the Navigation key
     mut unbind: Option<&mut Unbind>,
@@ -569,12 +569,20 @@ fn pump(
                 if !done {
                     plain.clear();
                     open(&mut src.tls, h.flags, payload, plain)?;
-                    if let Some(nav) = nav.as_deref_mut().filter(|n| n.channel() == Some(h.ch)) {
-                        if let Some((flags, reply)) = nav.phone(h, plain) {
-                            put(&mut src.tls, &mut src.out, h.ch, flags, 0, &reply)?;
+                    if let Some(nav) = nav.as_deref_mut() {
+                        match nav.channel() {
+                            Some(Channel::Proxy(ch)) if ch == h.ch => {
+                                if let Some((flags, reply)) = nav.phone(h, plain) {
+                                    put(&mut src.tls, &mut src.out, h.ch, flags, 0, &reply)?;
+                                }
+                                pos += h.hlen + h.len;
+                                continue;
+                            }
+                            Some(Channel::Car(ch)) if ch == h.ch => {
+                                nav.phone(h, plain);
+                            }
+                            _ => {}
                         }
-                        pos += h.hlen + h.len;
-                        continue;
                     }
                     if rw.is_none() {
                         match rs.phone(h, plain, ov)? {
@@ -2330,6 +2338,55 @@ mod tests {
                 (0x8005, Some(b"\x08\x01\x10\x02".to_vec())),
                 (crate::nav::RESET, None)
             ]
+        );
+    }
+
+    /// The car's own navigation status channel: the app gets the messages, the car everything, the phone the car's answer.
+    #[test]
+    fn nav_channel_of_the_car() {
+        const CH: u8 = 11;
+        const OPEN: &[u8] = b"\x00\x07\x08\x00\x10\x0b";
+        const OPENED: &[u8] = b"\x00\x08\x08\x00";
+        const POSITION: &[u8] = b"\x80\x05\x08\x01\x10\x02";
+        let phone = |p: &mut Peer| {
+            let (_, sdr) = p.recv();
+            let sdr = ServiceDiscoveryResponse::parse_from_bytes(&sdr[2..]).unwrap();
+            assert_eq!(sdr.services.len(), 1);
+            p.send(CH, ONE | CONTROL, 0, OPEN);
+            assert_eq!(p.recv().1, OPENED);
+            p.send(CH, ENCRYPTED | FIRST, POSITION.len() as u32, &POSITION[..3]);
+            p.send(CH, ENCRYPTED | LAST, 0, &POSITION[3..]);
+            assert_eq!(id(&p.recv().1), BYE_REQUEST);
+            p.send(0, ENCRYPTED | FIRST | LAST, 0, &BYE_RESPONSE.to_be_bytes());
+            expect_eof(p);
+        };
+        let car = |c: &mut Peer| {
+            let mut sdr = ServiceDiscoveryResponse::new();
+            let mut s = Service::new();
+            s.set_id(CH.into());
+            let n = s.navigation_status_service.mut_or_insert_default();
+            n.set_minimum_interval_ms(100);
+            n.set_type(crate::protos::navigation_status_service::InstrumentClusterType::ENUM);
+            sdr.services.push(s);
+            let mut m = (MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16)
+                .to_be_bytes()
+                .to_vec();
+            sdr.write_to_vec(&mut m).unwrap();
+            c.send(0, ENCRYPTED | FIRST | LAST, 0, &m);
+            assert_eq!(c.recv().1, OPEN);
+            c.send(CH, ONE | CONTROL, 0, OPENED);
+            assert_eq!(c.recv().1, POSITION[..3]);
+            assert_eq!(c.recv().1, POSITION[3..]);
+        };
+        let opts = Opts {
+            nav_hud: true,
+            ..Opts::default()
+        };
+        let (sink, log) = crate::nav::tests::recorder(usize::MAX);
+        session_with(opts, Some(sink), phone, car).unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            [(0x8005, Some(POSITION[2..].to_vec()))]
         );
     }
 

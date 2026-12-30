@@ -43,7 +43,7 @@
 	<string name="leave_to_map">Return to the map when the car turns off</string>
 	<string name="leave_to_map_desc">When the car disappears or ends the session, the proxy presses the car\'s Navigation key before ending the session. If a session ends while a full-screen app (such as Fermata) is on the car screen, Android Auto fails the next connection, which then succeeds only on the second attempt. For this the proxy tells Android Auto that the car has a Navigation key.</string>
 	<string name="nav_share">Share navigation hints with apps</string>
-	<string name="nav_share_desc">Sends the next maneuver, its distance, street and lanes, and the arrival time to apps that can show them on the car screen, such as a full-screen player. Any installed app that asks for the proxy\'s overlay permission can receive them. For this the proxy tells Android Auto that the car has an instrument cluster, so navigation apps send it turn-by-turn data; nothing is shared if the car has one of its own.</string>
+	<string name="nav_share_desc">Sends the next maneuver, its distance, street and lanes, and the arrival time to apps that can show them on the car screen, such as a full-screen player. Any installed app that asks for the proxy\'s overlay permission can receive them. If the car has no instrument cluster for navigation, the proxy tells Android Auto that it has one, so navigation apps send turn-by-turn data.</string>
 	<string name="changes_hint">Changes take effect the next time the proxy connects to the car.</string>
 
 	<string name="test_hu">Test head unit (host:port)</string>

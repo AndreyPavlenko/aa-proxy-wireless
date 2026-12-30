@@ -2,6 +2,7 @@
 //! SPDX-License-Identifier: GPL-2.0-only
 //! Logic ported from aa-proxy-rs (src/mitm.rs) by Mariusz Białończyk and contributors.
 
+use crate::nav::Channel;
 use crate::protos::ControlMessageType::MESSAGE_SERVICE_DISCOVERY_RESPONSE;
 use crate::protos::SensorMessageId::SENSOR_MESSAGE_BATCH;
 use crate::protos::SensorType::*;
@@ -18,7 +19,8 @@ pub const FLAG_LEAVE_TO_MAP: i32 = 8;
 /// While the car shows its own screen (reverse camera), keep it from the phone: Android Auto then keeps its displays on and
 /// a full-screen app (Fermata) plays on, as behind another Android Auto app ([`crate::overlay`]).
 pub const FLAG_KEEP_SCREEN: i32 = 16;
-/// Declare a navigation status (instrument cluster) channel to the phone on the car's behalf, for turn-by-turn data (`nav`).
+/// Give the app turn-by-turn data (`nav`) from the car's navigation status (instrument cluster) channel, or from one declared
+/// to the phone if the car has none.
 pub const FLAG_NAV_HUD: i32 = 32;
 
 const DHU_MAKE: &str = "Google";
@@ -35,7 +37,7 @@ pub struct Opts {
     pub keep_screen: bool,
     /// Declare the Navigation key, to press it when the car vanishes ([`FLAG_LEAVE_TO_MAP`]).
     pub leave_to_map: bool,
-    /// Declare a navigation status channel to the phone ([`FLAG_NAV_HUD`]).
+    /// Take turn-by-turn data from a navigation status channel ([`FLAG_NAV_HUD`]).
     pub nav_hud: bool,
 }
 
@@ -61,8 +63,8 @@ pub struct Patcher {
     input: Option<u8>,
     /// The proxy added the Navigation key to that channel (the car did not declare it).
     nav_key_added: bool,
-    /// The navigation status channel declared to the phone ([`FLAG_NAV_HUD`]).
-    hud: Option<u8>,
+    /// The navigation status channel to take data from ([`FLAG_NAV_HUD`]).
+    hud: Option<Channel>,
 }
 
 impl Patcher {
@@ -76,8 +78,8 @@ impl Patcher {
         }
     }
 
-    /// The navigation status channel declared to the phone, once the car's ServiceDiscoveryResponse has passed.
-    pub fn hud(&self) -> Option<u8> {
+    /// The navigation status channel to take data from, once the car's ServiceDiscoveryResponse has passed.
+    pub fn hud(&self) -> Option<Channel> {
         self.hud
     }
 
@@ -136,7 +138,7 @@ impl Patcher {
                     }
                     if opts.nav_hud {
                         *hud = crate::nav::declare(sdr);
-                        changed |= hud.is_some();
+                        changed |= matches!(hud, Some(Channel::Proxy(_)));
                     }
                     changed
                 })
