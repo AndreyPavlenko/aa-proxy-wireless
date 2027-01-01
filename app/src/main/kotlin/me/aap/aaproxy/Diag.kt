@@ -142,21 +142,21 @@ object Diag {
 		appendLine("dpi: ${prefs.dpi}, flags: ${prefs.flags}")
 		appendLine("bluetooth: ${bt?.run { if (isEnabled) "on" else "off" } ?: "unavailable"}")
 		appendLine("wifi: ${if (ctx.getSystemService(WifiManager::class.java).isWifiEnabled) "on" else "off"}")
-		prefs.carAddress?.let { mac ->
-			val car = ctx.carAssociation(mac)
-			appendLine("car: ${car?.displayName ?: "unknown"} (**:**:**:**:${mac.takeLast(5)})")
-			// Presence is observed exactly while the car is associated (auto-start)
-			appendLine("presence observed: ${car != null}")
-			if (bt != null) {
-				appendLine(
-					runCatching {
-						"bond: ${bt.getRemoteDevice(mac).bondState}, " +
-							"hfp: ${bt.getProfileConnectionState(BluetoothProfile.HEADSET)}, " +
-							"a2dp: ${bt.getProfileConnectionState(BluetoothProfile.A2DP)}"
-					}.getOrElse { "bond: unknown ($it)" }
-				)
-			}
-		} ?: appendLine("car: none selected")
+		val cars = ctx.cars()
+		if (cars.isEmpty()) appendLine("car: none selected")
+		cars.forEach { (mac, car) ->
+			appendLine("car: ${car.displayName ?: "unknown"} (**:**:**:**:${mac.takeLast(5)})")
+			appendLine("  bond: ${runCatching { bt.getRemoteDevice(mac).bondState }.getOrElse { "unknown ($it)" }}")
+			if (mac == prefs.carAddress) appendLine("  last connected")
+		}
+		if (bt != null) {
+			appendLine(
+				runCatching {
+					"hfp: ${bt.getProfileConnectionState(BluetoothProfile.HEADSET)}, " +
+						"a2dp: ${bt.getProfileConnectionState(BluetoothProfile.A2DP)}"
+				}.getOrElse { "hfp, a2dp: unknown ($it)" }
+			)
+		}
 		val x509 = CertificateFactory.getInstance("X.509")
 		listOf("md", "hu").forEach { who ->
 			appendLine(

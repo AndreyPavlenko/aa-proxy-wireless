@@ -17,13 +17,17 @@ fun Context.installCerts(): File = File(filesDir, "certs").apply {
 	}
 }
 
-fun Context.carAssociation(mac: String): AssociationInfo? = getSystemService(CompanionDeviceManager::class.java)
-	.myAssociations
-	.find { mac.equals(it.deviceMacAddress?.toString(), true) }
+// MacAddress.toString() is lower case, BluetoothDevice.address is upper case
+val AssociationInfo.mac get() = deviceMacAddress.toString().uppercase()
+
+/** The checked cars by address: every association of the app is one. */
+fun Context.cars(): Map<String, AssociationInfo> =
+	getSystemService(CompanionDeviceManager::class.java).myAssociations.associateBy { it.mac }
 
 class Prefs(ctx: Context) {
 	private val sp = ctx.getSharedPreferences("aaproxy", Context.MODE_PRIVATE)
 
+	// The last connected car: a manual start tries it first
 	var carAddress: String?
 		get() = sp.getString("carAddress", null)
 		set(v) = sp.edit { putString("carAddress", v) }

@@ -31,20 +31,19 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -74,8 +73,7 @@ class MainActivity : ComponentActivity() {
 	private val prefs by lazy { Prefs(this) }
 	private val cdm by lazy { getSystemService(CompanionDeviceManager::class.java) }
 	private var devices by mutableStateOf(emptyList<BluetoothDevice>())
-	private var car by mutableStateOf<String?>(null)
-	private var association by mutableStateOf<AssociationInfo?>(null)
+	private var cars by mutableStateOf(emptyMap<String, AssociationInfo>())
 	private var granted by mutableStateOf(false)
 	private var message by mutableStateOf("")
 
@@ -85,7 +83,6 @@ class MainActivity : ComponentActivity() {
 	override fun onCreate(savedInstanceState: Bundle?) {
 		enableEdgeToEdge()
 		super.onCreate(savedInstanceState)
-		car = prefs.carAddress
 		// Not again on recreation (rotation)
 		if (savedInstanceState == null) perms.launch(PERMS)
 		setContent {
@@ -107,7 +104,7 @@ class MainActivity : ComponentActivity() {
 			} else {
 				emptyList()
 			}
-		association = car?.let(::carAssociation)
+		cars = cars()
 	}
 
 	private fun enableAutoStart(mac: String) {
@@ -140,6 +137,8 @@ class MainActivity : ComponentActivity() {
 	private fun disableAutoStart(info: AssociationInfo) {
 		observe(info, false)
 		cdm.disassociate(info.id)
+		// From now on the system does not report that the car left
+		if (ProxyService.running.value) ProxyService.carAbsent(this, info.mac)
 		refresh()
 	}
 
@@ -156,12 +155,15 @@ class MainActivity : ComponentActivity() {
 		}
 	}
 
-	@OptIn(ExperimentalMaterial3Api::class)
 	@SuppressLint("MissingPermission")
+	private fun carName(mac: String) =
+		devices.find { it.address == mac }?.name ?: cars[mac]?.displayName?.toString() ?: mac
+
+	@OptIn(ExperimentalMaterial3Api::class)
 	@Composable
 	private fun Screen() {
-		val ready = granted && association != null
-		val carName = devices.firstOrNull { it.address == car }?.name ?: car ?: stringResource(R.string.car_unknown)
+		val ready = granted && cars.isNotEmpty()
+		val carNames = cars.keys.joinToString(transform = ::carName)
 		var setupExpanded by remember(ready) { mutableStateOf(!ready) }
 		var diagExpanded by remember { mutableStateOf(false) }
 		var updateExpanded by remember { mutableStateOf(false) }
@@ -183,17 +185,17 @@ class MainActivity : ComponentActivity() {
 				verticalArrangement = Arrangement.spacedBy(20.dp)
 			) {
 				if (ready) {
-					Status(carName)
+					Status(carNames)
 					CollapsibleSection(
 						stringResource(R.string.setup),
 						setupExpanded,
 						{ setupExpanded = !setupExpanded },
-						stringResource(R.string.setup_summary, carName)
+						stringResource(R.string.setup_summary, carNames)
 					) { SetupSteps() }
 				} else {
 					Hint(stringResource(R.string.intro))
 					Section(stringResource(R.string.setup)) { SetupSteps() }
-					Status(null)
+					Status(carNames)
 				}
 
 				Section(stringResource(R.string.options)) {
@@ -333,58 +335,38 @@ class MainActivity : ComponentActivity() {
 		}
 	}
 
-	@SuppressLint("MissingPermission")
 	@Composable
 	private fun ColumnScope.SetupSteps() {
 		Step(1, stringResource(R.string.perms_title), stringResource(R.string.perms_desc), granted) {
 			if (!granted) FilledTonalButton({ perms.launch(PERMS) }) { Text(stringResource(R.string.perms_grant)) }
 		}
-		Step(
-			2,
-			stringResource(R.string.car_title),
-			stringResource(R.string.car_desc),
-			devices.any {
-				it.address == car
-			}
-		) {
-			if (granted && devices.isEmpty()) Hint(stringResource(R.string.car_none))
-			Column(Modifier.selectableGroup()) {
-				devices.forEach { d ->
-					val selected = d.address == car
+		Step(2, stringResource(R.string.car_title), stringResource(R.string.car_desc), cars.isNotEmpty()) {
+			// A checked car stays listed while Bluetooth is off or the car is unpaired
+			val addresses = devices.map { it.address } union cars.keys
+			if (granted && addresses.isEmpty()) Hint(stringResource(R.string.car_none))
+			Column {
+				addresses.forEach { mac ->
+					val info = cars[mac]
+					val name = carName(mac)
 					Row(
-						Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(selected, role = Role.RadioButton) {
-							// Only the selected car's auto-start is shown, so the old one could not be disabled later
-							if (!selected) association?.let(::disableAutoStart)
-							car = d.address
-							prefs.carAddress = d.address
-							refresh()
+						Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(info != null, role = Role.Checkbox) {
+							if (info == null) enableAutoStart(mac) else disableAutoStart(info)
 						},
 						verticalAlignment = Alignment.CenterVertically
 					) {
-						RadioButton(selected, null)
+						Checkbox(info != null, null)
 						Column(Modifier.padding(start = 12.dp)) {
-							Text(
-								d.name ?: stringResource(R.string.car_unknown),
-								style = MaterialTheme.typography.bodyLarge
-							)
-							Hint(d.address)
+							Text(name, style = MaterialTheme.typography.bodyLarge)
+							if (name != mac) Hint(mac)
 						}
 					}
 				}
 			}
 		}
-		Step(3, stringResource(R.string.auto_title), stringResource(R.string.auto_desc), association != null) {
-			car?.let { mac ->
-				association?.let {
-					Hint(stringResource(R.string.auto_on))
-					OutlinedButton({ disableAutoStart(it) }) { Text(stringResource(R.string.auto_disable)) }
-				} ?: FilledTonalButton({ enableAutoStart(mac) }) { Text(stringResource(R.string.auto_enable)) }
-			}
-		}
 	}
 
 	@Composable
-	private fun Status(carName: String?) {
+	private fun Status(carNames: String) {
 		val husDown by ProxyService.husDown.collectAsState()
 		if (husDown) {
 			var dismissed by remember { mutableStateOf(false) }
@@ -416,6 +398,8 @@ class MainActivity : ComponentActivity() {
 		}
 		val running by ProxyService.running.collectAsState()
 		val status by ProxyService.status.collectAsState()
+		val car by ProxyService.car.collectAsState()
+		val name = if (running) car?.let(::carName) else carNames
 		val c = MaterialTheme.colorScheme
 		Card(
 			Modifier.fillMaxWidth(),
@@ -431,9 +415,9 @@ class MainActivity : ComponentActivity() {
 						stringResource(if (running) R.string.status_running else R.string.status_stopped),
 						style = MaterialTheme.typography.titleLarge
 					)
-					if (carName != null) {
+					if (!name.isNullOrEmpty()) {
 						Text(
-							carName,
+							name,
 							color = if (running) c.onPrimaryContainer else c.onSurfaceVariant,
 							style = MaterialTheme.typography.bodyMedium
 						)
@@ -450,13 +434,11 @@ class MainActivity : ComponentActivity() {
 				Button(
 					{ if (running) ProxyService.stop(this@MainActivity) else ProxyService.start(this@MainActivity) },
 					Modifier.fillMaxWidth(),
-					running || association != null
+					running || cars.isNotEmpty()
 				) {
 					Text(stringResource(if (running) R.string.stop else R.string.start))
 				}
-				if (!running &&
-					association == null
-				) {
+				if (!running && cars.isEmpty()) {
 					Text(stringResource(R.string.start_hint), style = MaterialTheme.typography.bodyMedium)
 				}
 			}
