@@ -27,8 +27,14 @@ data class CarWifiInfo(val ssid: String, val key: String, val bssid: String, val
 
 class CarEndpoint(val ip: String, val port: Int, val wifi: CarWifiInfo)
 
-// ready: the car's link is settled; no RFCOMM (paging, L2CAP) is attempted before that
-class CarBootstrap(private val device: BluetoothDevice, private val ready: () -> Boolean) : Closeable {
+// next: the car to try now, null if none is ready; no RFCOMM (paging, L2CAP) is attempted before its link is settled
+// refused: the car did not accept RFCOMM
+// connected: the car that accepted it; may throw IOException if the session is over or the car is no longer selected
+class CarBootstrap(
+	private val next: () -> BluetoothDevice?,
+	private val refused: (BluetoothDevice) -> Unit,
+	private val connected: (BluetoothDevice) -> Unit
+) : Closeable {
 	private class Frame(val id: Int, val data: ByteArray)
 
 	private val queue = LinkedBlockingQueue<Frame>()
@@ -44,6 +50,7 @@ class CarBootstrap(private val device: BluetoothDevice, private val ready: () ->
 	@RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
 	fun start(): CarEndpoint {
 		val s = connect()
+		connected(s.remoteDevice)
 		val input = DataInputStream(s.inputStream)
 		out = s.outputStream
 		thread(isDaemon = true, name = "CarBootstrapReader") { read(input) }
@@ -79,7 +86,8 @@ class CarBootstrap(private val device: BluetoothDevice, private val ready: () ->
 		val deadline = SystemClock.elapsedRealtime() + CONNECT_WINDOW_MS
 		var err: IOException? = null
 		while (SystemClock.elapsedRealtime() < deadline) {
-			if (ready()) {
+			val device = next()
+			if (device != null) {
 				val s = device.createRfcommSocketToServiceRecord(AAW_UUID)
 				socket = s
 				// close() may have run before the assignment
@@ -88,13 +96,14 @@ class CarBootstrap(private val device: BluetoothDevice, private val ready: () ->
 					break
 				}
 				try {
-					Diag.log { "RFCOMM connecting" }
+					Diag.log { "RFCOMM connecting to ${device.address.takeLast(5)}" }
 					s.connect()
 					Diag.log { "RFCOMM connected" }
 					return s
 				} catch (e: IOException) {
 					Diag.log { "RFCOMM connect failed: $e" }
 					s.close()
+					refused(device)
 					err = e
 				}
 			}
@@ -179,8 +188,9 @@ class CarBootstrap(private val device: BluetoothDevice, private val ready: () ->
 					VERSION_REQ -> {
 						Log.i(TAG, "Car VersionRequest ${m[1]}.${m[2]}")
 						// Car HU reboots without serial (3) and device info (6); stable per-car ids like gearhead's
+						val address = socket!!.remoteDevice.address
 						val id = { tag: String ->
-							UUID.nameUUIDFromBytes("${device.address}/$tag".encodeToByteArray()).toString()
+							UUID.nameUUIDFromBytes("$address/$tag".encodeToByteArray()).toString()
 						}
 						val devId = id("device")
 						send(

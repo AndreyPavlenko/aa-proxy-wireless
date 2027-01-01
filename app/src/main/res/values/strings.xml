@@ -19,15 +19,9 @@
 	<string name="perms_title">Grant permissions</string>
 	<string name="perms_desc">The app needs access to nearby devices to talk to the car over Bluetooth and Wi-Fi, and permission to show a notification while the proxy is running.</string>
 	<string name="perms_grant">Grant permissions</string>
-	<string name="car_title">Choose your car</string>
-	<string name="car_desc">Select the car from your paired Bluetooth devices. Pair the phone with the car in the Bluetooth settings first if it is not listed.</string>
+	<string name="car_title">Choose your cars</string>
+	<string name="car_desc">Select one or more of your paired Bluetooth devices. The proxy starts automatically when one of them connects. Pair the phone with the car in the Bluetooth settings first if it is not listed.</string>
 	<string name="car_none">No paired Bluetooth devices were found.</string>
-	<string name="car_unknown">Unknown device</string>
-	<string name="auto_title">Enable auto-start</string>
-	<string name="auto_desc">The phone remembers the car as a companion device, so the proxy starts automatically whenever the car is nearby and connected.</string>
-	<string name="auto_on">Auto-start is enabled for this car.</string>
-	<string name="auto_enable">Enable auto-start</string>
-	<string name="auto_disable">Disable auto-start</string>
 
 	<string name="options">Options</string>
 	<string name="dpi">Screen density (DPI)</string>

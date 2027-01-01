@@ -7,7 +7,6 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
@@ -42,17 +41,18 @@ class ProxyService : Service() {
 		// A cold-start HU link flaps; defer stopping so a quick reconnect keeps the session's retry alive.
 		private const val ABSENT_GRACE_MS = 8_000L
 
-		// On a cold start the HU drops its first ACL ~0.5 s in and re-pages. An L2CAP channel pending at
-		// that drop makes the phone re-page too; the pages collide (CONTROLLER_BUSY) and the next link
-		// carries no L2CAP at all until Bluetooth is restarted. So RFCOMM waits for a link this old.
-		private const val SETTLE_MS = 3_000L
-
 		// A session ending this fast on the phone side is usually a Gearhead :projection crash at startup
 		private const val EARLY_DROP_MS = 5_000L
 
 		// Refused connections, 1 s apart, before the server counts as not running: after a crash it is back in 1-2 s
 		private const val HUS_RETRIES = 3
 		private const val ACTION_ABSENT = "me.aap.aaproxy.ABSENT"
+
+		// Serves the car that appeared during the previous session
+		private const val ACTION_NEXT = "me.aap.aaproxy.NEXT"
+
+		// Address of the car that appeared or disappeared
+		private const val EXTRA_CAR = "car"
 
 		// One session against a test head unit at host:port (EXTRA_TARGET), skipping Bluetooth and Wi-Fi
 		private const val ACTION_TEST = "me.aap.aaproxy.TEST"
@@ -65,6 +65,8 @@ class ProxyService : Service() {
 		private val _husDown = MutableStateFlow(false)
 		val husDown: StateFlow<Boolean> = _husDown
 		private var session: Thread? = null
+		private val links = CarLinks()
+		val car = links.car
 		val status: StateFlow<String> = _status
 		val running: StateFlow<Boolean> = _running
 
@@ -92,8 +94,9 @@ class ProxyService : Service() {
 		fun aaSettings() = Intent("com.google.android.projection.gearhead.SETTINGS")
 			.setPackage("com.google.android.projection.gearhead")
 
-		fun start(ctx: Context) {
-			ctx.startForegroundService(Intent(ctx, ProxyService::class.java))
+		/** Starts with the car that appeared, or searches for an available one if null. */
+		fun start(ctx: Context, mac: String? = null) {
+			ctx.startForegroundService(Intent(ctx, ProxyService::class.java).putExtra(EXTRA_CAR, mac))
 		}
 
 		/** A test session, e.g. with the Desktop Head Unit reached through `adb reverse` (see README). */
@@ -104,16 +107,23 @@ class ProxyService : Service() {
 		}
 
 		// Car went away: debounced stop (see ACTION_ABSENT in onStartCommand), not an immediate teardown.
-		fun carAbsent(ctx: Context) {
-			ctx.startForegroundService(Intent(ctx, ProxyService::class.java).setAction(ACTION_ABSENT))
+		fun carAbsent(ctx: Context, mac: String) {
+			ctx.startForegroundService(
+				Intent(ctx, ProxyService::class.java).setAction(ACTION_ABSENT).putExtra(EXTRA_CAR, mac)
+			)
 		}
 
 		fun stop(ctx: Context) {
+			links.clear()
 			ctx.stopService(Intent(ctx, ProxyService::class.java))
 		}
 	}
 
+	// Main thread only: an instance runs one session, so nothing of one car's session reaches another's
 	private var own: Thread? = null
+
+	// Guarded by links
+	private var ended = false
 
 	// Session thread only: the bootstrap kept open across a car-requested restart
 	private var boot: CarBootstrap? = null
@@ -124,11 +134,11 @@ class ProxyService : Service() {
 	// Session thread only: endpoint of the active bootstrap, kept for one TCP-only retry after an early drop
 	private var endpoint: CarEndpoint? = null
 
+	// Session thread only: elapsedRealtime of the last attempt by car address
+	private val tried = HashMap<String, Long>()
+
 	// host:port of a test head unit for this instance's session; null for the car
 	@Volatile private var test: String? = null
-
-	// elapsedRealtime when the car's link last came up; 0 while it is absent
-	@Volatile private var linkUp = 0L
 
 	@Volatile private var active = false
 	private val stop = CountDownLatch(1)
@@ -136,11 +146,12 @@ class ProxyService : Service() {
 
 	// Closeables of the current attempt; guarded by itself, also serializes against stop
 	private val open = ArrayList<Closeable>()
+	private val prefs by lazy { Prefs(this) }
 	private val nm by lazy { getSystemService(NotificationManager::class.java) }
 	private val handler = Handler(Looper.getMainLooper())
 	private val stopSoon =
 		Runnable {
-			if (!active) {
+			if (!active && (own == null || links.gone)) {
 				Log.i(TAG, "Car absent; grace elapsed, stopping")
 				stopSelf()
 			}
@@ -164,16 +175,21 @@ class ProxyService : Service() {
 	override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
 		nm.createNotificationChannel(NotificationChannel("proxy", "Proxy", NotificationManager.IMPORTANCE_LOW))
 		startForeground(1, notification(_status.value), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-		if (intent?.action == ACTION_ABSENT) {
-			linkUp = 0L
-			// A test session does not use the car: its Bluetooth coming and going must not stop it
-			if (test == null) handler.postDelayed(stopSoon, ABSENT_GRACE_MS)
+		val action = intent?.action
+		// Resolved here, not when sent: the waiting car may have disappeared in between
+		val mac = if (action == ACTION_NEXT) links.waiting(cars().keys) else intent?.getStringExtra(EXTRA_CAR)
+		val now = SystemClock.elapsedRealtime()
+		if (action == ACTION_ABSENT) mac?.let { links.disappeared(it, now) }
+		if (action == ACTION_ABSENT || (action == ACTION_NEXT && mac == null)) {
+			// Another car's absence does not concern the session; a test session has no car
+			if (own == null || (mac != null && mac == links.car.value)) handler.postDelayed(stopSoon, ABSENT_GRACE_MS)
 			return START_NOT_STICKY
 		}
-		linkUp = SystemClock.elapsedRealtime()
-		handler.removeCallbacks(stopSoon)
-		if (own?.isAlive != true) {
-			test = if (intent?.action == ACTION_TEST) intent.getStringExtra(EXTRA_TARGET) else null
+		if (action != ACTION_NEXT) mac?.let { links.appeared(it, now) }
+		if (own == null) {
+			handler.removeCallbacks(stopSoon)
+			test = if (action == ACTION_TEST) intent.getStringExtra(EXTRA_TARGET) else null
+			links.begin(mac, now)
 			synchronized(ProxyService) {
 				val prev = session
 				_running.value = true
@@ -187,6 +203,8 @@ class ProxyService : Service() {
 						it.start()
 					}
 			}
+		} else if (mac != null && mac == links.car.value) {
+			handler.removeCallbacks(stopSoon)
 		}
 		return START_NOT_STICKY
 	}
@@ -201,6 +219,19 @@ class ProxyService : Service() {
 		nm.cancel(HUS_NOTIFICATION)
 		closeAll()
 		super.onDestroy()
+		end()
+		// Nothing may be started without a checked car: the app has no association, a background start would throw
+		if (links.waiting(cars().keys) != null) {
+			startForegroundService(Intent(this, ProxyService::class.java).setAction(ACTION_NEXT))
+		}
+	}
+
+	// The first caller uses up the session's car: an appearance recorded after that is left for onDestroy
+	private fun end() = synchronized(links) {
+		if (!ended) {
+			ended = true
+			links.end()
+		}
 	}
 
 	private fun notification(text: String) = Notification
@@ -280,6 +311,7 @@ class ProxyService : Service() {
 			Log.e(TAG, "Session failed", e)
 			status("Error: ${e.message}")
 		} finally {
+			end()
 			if (stopped) _status.value = "Stopped" else stopSelf()
 			synchronized(ProxyService) { if (session === Thread.currentThread()) _running.value = false }
 		}
@@ -287,19 +319,12 @@ class ProxyService : Service() {
 
 	@SuppressLint("WakelockTimeout")
 	private fun session() {
-		val prefs = Prefs(this)
 		val target = test
-		val device =
-			if (target != null) {
-				null
-			} else {
-				val mac = prefs.carAddress ?: return status("Error: no car selected")
-				if (carAssociation(mac) == null) return status("Error: enable auto-start for the car first")
-				if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-					return status("Error: Bluetooth permission denied")
-				}
-				getSystemService(BluetoothManager::class.java).adapter.getRemoteDevice(mac)
-			}
+		if (target == null &&
+			checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+		) {
+			return status("Error: Bluetooth permission denied")
+		}
 		if (SDK_INT >= 37 &&
 			checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
 		) {
@@ -313,11 +338,12 @@ class ProxyService : Service() {
 		wake.acquire()
 		try {
 			var attempt = 1
+			var searching = target == null && links.car.value == null
 			var next: Pair<Socket, Socket>? = null
 			while (true) {
 				val (phone, car) =
 					next?.also { next = null } ?: try {
-						if (device == null) connectTest(target!!) else connect(device)
+						(if (target != null) connectTest(target) else connect()).also { searching = false }
 					} catch (e: IOException) {
 						boot = null
 						wifi = null
@@ -326,7 +352,14 @@ class ProxyService : Service() {
 						if (stopped) return
 						Log.w(TAG, "Attempt $attempt failed", e)
 						status("Error: ${e.message}")
-						if (attempt++ == ATTEMPTS || stop.await(5, TimeUnit.SECONDS)) return
+						// Before abandon: after the last attempt the cars that wait are left for onDestroy
+						if (attempt++ == ATTEMPTS) return
+						if (searching) {
+							synchronized(links) { if (!ended) links.abandon(SystemClock.elapsedRealtime()) }
+							// Posted for the abandoned car; it would cut the grace of the next one
+							handler.removeCallbacks(stopSoon)
+						}
+						if (stop.await(5, TimeUnit.SECONDS)) return
 						continue
 					}
 				val started = SystemClock.elapsedRealtime()
@@ -363,10 +396,10 @@ class ProxyService : Service() {
 				status(err?.let { "Error: $it" + if (stale) " (restart the head unit server)" else "" } ?: "Stopped")
 				// The car ends sessions (reset, ByeBye) but may keep its Bluetooth link, so no presence event would restart it.
 				// On power-off the link drops within 1 s; some dongles (AAWireless) also drop Bluetooth after bootstrap, so
-				// linkUp is already 0 when the session ends. Gearhead needs ~0.75 s to tear down: connecting to port 5277
+				// the link is already gone when the session ends. Gearhead needs ~0.75 s to tear down: connecting to port 5277
 				// earlier consumes the server's single session. No wait if already absent: stopSoon could fire in it and
 				// replace the error status with "Stopped".
-				if (stale || target != null || linkUp == 0L || stop.await(2, TimeUnit.SECONDS) || linkUp == 0L) return
+				if (stale || target != null || links.gone || stop.await(2, TimeUnit.SECONDS) || links.gone) return
 				// After an early phone drop, retry TCP on the existing car Wi-Fi once before tearing down for RFCOMM
 				val ep = endpoint
 				// The null check here is for the smart cast
@@ -409,7 +442,7 @@ class ProxyService : Service() {
 
 	// Car first: it refused RFCOMM when bootstrap ran after the AA session started; the AA server tolerates idle
 	@RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
-	private fun connect(device: BluetoothDevice): Pair<Socket, Socket> {
+	private fun connect(): Pair<Socket, Socket> {
 		val resume = boot != null
 		// Before the car bootstrap, so the server can be started while it runs. Bind, not connect: an accepted
 		// connection uses up the server's session; the bind fails only while the server listens on *:5277.
@@ -420,15 +453,42 @@ class ProxyService : Service() {
 			)
 		}
 		val bootstrap =
-			boot ?: track(CarBootstrap(device) { linkUp != 0L && SystemClock.elapsedRealtime() - linkUp >= SETTLE_MS })
+			boot ?: getSystemService(BluetoothManager::class.java).adapter.let { adapter ->
+				track(
+					CarBootstrap(
+						next = {
+							// Read every time: cars can be checked and unchecked during a search
+							val cars = cars()
+							val car = links.car.value
+							// Never getRemoteDevice(): RFCOMM to an unbonded device can open a pairing dialog
+							val found = adapter.bondedDevices.filter { it.address in cars && (car == null || it.address == car) }
+							if (found.isEmpty()) throw IOException("no paired car selected or Bluetooth is off")
+							val now = SystemClock.elapsedRealtime()
+							found
+								.filter { links.ready(it.address, now) }
+								// Least recently tried; at first the last connected car
+								.minByOrNull { tried[it.address] ?: if (it.address == prefs.carAddress) -1L else 0L }
+								?.also { tried[it.address] = now }
+						},
+						refused = { synchronized(links) { if (!ended) links.refused(it.address) } },
+						connected = {
+							synchronized(links) {
+								if (ended) throw IOException("Stopped")
+								links.claim(it.address, SystemClock.elapsedRealtime())
+							}
+							// Unchecked while RFCOMM was connecting. After the claim: a later uncheck finds the session's car
+							if (it.address !in cars()) throw IOException("the car is no longer selected")
+							prefs.carAddress = it.address
+							Diag.log {
+								"Car bond=${it.bondState} hfp=${adapter.getProfileConnectionState(BluetoothProfile.HEADSET)} " +
+									"a2dp=${adapter.getProfileConnectionState(BluetoothProfile.A2DP)}"
+							}
+						}
+					)
+				)
+			}
 		boot = bootstrap
 		status(if (resume) "Car requested a new session" else "Connecting to car")
-		Diag.log {
-			getSystemService(BluetoothManager::class.java).adapter.run {
-				"Car bond=${device.bondState} hfp=${getProfileConnectionState(BluetoothProfile.HEADSET)} " +
-					"a2dp=${getProfileConnectionState(BluetoothProfile.A2DP)}"
-			}
-		}
 		val ep = if (resume) bootstrap.endpoint() else bootstrap.start()
 		endpoint = ep
 		val old = wifi

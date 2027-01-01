@@ -14,7 +14,7 @@ An Android port of [aa-proxy-rs](https://github.com/aa-proxy/aa-proxy-rs). Many 
 
 ## Features
 
-- **Auto-start** via Companion Device Manager when the paired car connects.
+- **Auto-start** via Companion Device Manager when one of the selected paired cars connects.
 - **Screen density (DPI)** override for the Android Auto display.
 - **No tap restriction** — hides vehicle speed from Android Auto so tap and scroll limits are not triggered while driving.
 - **Video in motion** — hides vehicle motion sensors from Android Auto so video can play while driving. *Warning: watching video while driving is dangerous and may be illegal; the driver is solely responsible.*
@@ -30,7 +30,7 @@ An Android port of [aa-proxy-rs](https://github.com/aa-proxy/aa-proxy-rs). Many 
 
 1. Install the APK from [GitHub Releases](https://github.com/AndreyPavlenko/aa-proxy-wireless/releases).
 2. Pair the phone with the car over Bluetooth and turn on Wi-Fi.
-3. Open the app, grant the required permissions, choose your car, and enable auto-start.
+3. Open the app, grant the required permissions, and check one or more cars: the proxy starts automatically when one of them connects. The Start button looks for the available one.
 4. Disable wireless Android Auto in the Android Auto settings so Android Auto connects through the proxy: tap the version number 10 times to enable developer mode, open the menu, choose "Developer settings", and disable "Wireless Android Auto".
 5. Start the Android Auto head unit server: in Android Auto settings, open the menu and choose "Start head unit server".
 6. On the first connection, accept the prompt on the car screen if it asks whether to use this device for Android Auto.
